@@ -346,6 +346,7 @@ def test_agent_rename_cascades(tmp_path) -> None:
     from core.history import ConversationHistory
     from core.job_store import JobStore
     from core.memory import MemoryStore
+    from core.subagents import SubagentRun
 
     client, agent = _client(tmp_path)
     history_db = str(tmp_path / "history.db")
@@ -361,6 +362,16 @@ def test_agent_rename_cascades(tmp_path) -> None:
         h = ConversationHistory(db_path=history_db)
         await h.set_chat_agent("telegram", "u1", "coach", "")  # default-bot binding
         await h.add_turn("telegram:coach", "u1", "user", "hi")  # the bot's own channel
+        await h.start_subagent_chat(
+            SubagentRun(
+                run_id="sub_coach",
+                agent="coach",
+                task="exercise plan",
+                origin_channel="telegram:coach",
+                origin_user_id="u1",
+            )
+        )
+        await h.save_subagent_payload("sub_coach", {"system": "coach prompt"})
         m = MemoryStore(db_path=memory_db)
         await m._ensure_schema()
         async with aiosqlite.connect(memory_db) as db:
@@ -390,6 +401,17 @@ def test_agent_rename_cascades(tmp_path) -> None:
             assert [row[0] for row in await cur.fetchall()] == ["trainer"]
         job = await agent.job_store.get_job("j1")
         assert job["agent"] == "trainer" and job["channel"] == "telegram:trainer"
+        origin = ("telegram:trainer", "u1", "")
+        assert await h.list_subagent_chats(("telegram:coach", "u1", "")) == []
+        [run] = await h.list_subagent_chats(origin)
+        assert run["run_id"] == "sub_coach"
+        assert (await h.subagent_transcript_rows("sub_coach"))[0]["payload"]["content"] == (
+            "exercise plan"
+        )
+        assert await h.get_subagent_payload(*origin, "sub_coach") == {"system": "coach prompt"}
+        await h.clear(*origin)
+        assert await h.list_subagent_chats(origin) == []
+        assert await h.subagent_transcript_rows("sub_coach") == []
 
     asyncio.run(check())
 

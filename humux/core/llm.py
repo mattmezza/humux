@@ -23,6 +23,8 @@ from core import metrics
 from core.pricing import usd_amount
 from core.reasoning import DEFAULT_BASE_URLS, normalize_setting, reasoning_kwargs
 
+log = logging.getLogger(__name__)
+
 # Typed API errors from both provider SDKs (auth, 4xx, 5xx, timeout…), caught at
 # the turn boundary so a failed model call reaches the user instead of dying in
 # the channel layer (#317). openai is imported lazily, like the client itself, so
@@ -100,6 +102,15 @@ def record_sent_payload(ctx: tuple[str, str, str, str] | None, payload: dict[str
 
 def get_sent_payload(ctx: tuple[str, str, str, str]) -> dict[str, Any] | None:
     return _LAST_SENT.get(ctx)
+
+
+async def _persist_sent_payload(payload: dict[str, Any]) -> None:
+    persist = _capture_writer.get()
+    if persist is not None:
+        try:
+            await persist(payload)
+        except Exception:
+            log.exception("Failed to persist inference payload for %s", _capture_ctx.get())
 
 
 def list_captured() -> list[tuple[str, str, str, str]]:
@@ -658,9 +669,7 @@ class LLMClient:
             "tools": list(tools),
         }
         record_sent_payload(_capture_ctx.get(), payload)
-        persist = _capture_writer.get()
-        if persist is not None:
-            await persist(payload)
+        await _persist_sent_payload(payload)
         if self.provider == "anthropic":
             client_any = cast(Any, self._client)
             messages_client = cast(Any, getattr(client_any, "messages"))  # type: ignore[attr-defined]
@@ -708,8 +717,7 @@ class LLMClient:
             usage = _anthropic_usage(response)
             await self._record_usage(resolved_model, response, usage)
             payload["usage"] = usage  # backfill real context size for Inspect (#116)
-            if persist is not None:
-                await persist(payload)
+            await _persist_sent_payload(payload)
             return LLMResponse(
                 text="\n".join(text_parts).strip(),
                 tool_calls=tool_calls,
@@ -724,8 +732,7 @@ class LLMClient:
         if result.reasoning:
             reasoning_log.info("%s", result.reasoning)
         payload["usage"] = result.usage  # backfill real context size for Inspect (#116)
-        if persist is not None:
-            await persist(payload)
+        await _persist_sent_payload(payload)
         return result
 
     async def _generate_chat(

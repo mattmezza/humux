@@ -10,12 +10,13 @@ from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
 
+import pytest
 from fastapi.testclient import TestClient
 
 from api.admin import AgentState, create_admin_app
 from channels.telegram import _MENU_COMMANDS, TelegramChannel
 from core.config_store import ConfigStore
-from core.history import ConversationHistory
+from core.history import ConversationHistory, WebShare
 from core.subagents import SubagentRun
 from core.transcript import strip_preamble, to_entries
 
@@ -23,20 +24,19 @@ from core.transcript import strip_preamble, to_entries
 class _Store:
     """Config-store stub; history lives under tmp_path."""
 
-    def __init__(self, tmp_path):
+    def __init__(self, tmp_path, *, setup_complete=True, has_password=True):
+        self._setup_complete = setup_complete
         self._data = {
             "history.db_path": str(tmp_path / "history.db"),
             "agent.name": "Ada",
         }
+        if has_password:
+            self._data.update({"admin.password_hash": "hash", "admin.password_salt": "salt"})
 
     async def is_setup_complete(self) -> bool:
-        return True
+        return self._setup_complete
 
     async def get(self, key: str):
-        if key == "admin.password_hash":
-            return "hash"
-        if key == "admin.password_salt":
-            return "salt"
         return self._data.get(key)
 
     async def set_many(self, values: dict) -> None:
@@ -53,8 +53,10 @@ def _history(tmp_path) -> ConversationHistory:
     return ConversationHistory(db_path=str(tmp_path / "history.db"))
 
 
-def _client(tmp_path) -> TestClient:
-    app, _ = create_admin_app(AgentState(agent=None), cast(ConfigStore, _Store(tmp_path)))
+def _client(tmp_path, **store_options) -> TestClient:
+    app, _ = create_admin_app(
+        AgentState(agent=None), cast(ConfigStore, _Store(tmp_path, **store_options))
+    )
     return TestClient(app)
 
 
@@ -69,7 +71,7 @@ def test_token_is_stable_per_context_and_unique_across_contexts(tmp_path) -> Non
         other = await h.web_token("telegram", "u2", "c2")
         assert first == second  # the link stays shareable
         assert len(first) > 32 and other != first
-        assert await h.resolve_web_token(first) == ("telegram", "u1", "c1")
+        assert await h.resolve_web_token(first) == WebShare(("telegram", "u1", "c1"), False)
         assert await h.resolve_web_token("nope") is None
 
     asyncio.run(go())
@@ -202,6 +204,7 @@ def test_injection_mode_has_text_entries_only(tmp_path) -> None:
 def test_public_subagent_transcripts_are_separate_and_scoped_to_the_share(tmp_path) -> None:
     async def seed():
         history = _history(tmp_path)
+        main_token = await history.web_token("telegram", "u1", "c1")
         await history.add_turn("telegram", "u1", "user", "main request", "c1")
         for run_id, user, task, parent in (
             ("sub_a", "u1", "first task", ""),
@@ -223,10 +226,23 @@ def test_public_subagent_transcripts_are_separate_and_scoped_to_the_share(tmp_pa
             await history.append_subagent_messages(
                 run_id, [{"role": "assistant", "content": f"result of {task}"}]
             )
-        return await history.web_token("telegram", "u1", "c1")
+        tree_token = await history.web_token("telegram", "u1", "c1", include_subagents=True)
+        assert await history.web_token("telegram", "u1", "c1") == main_token
+        return main_token, tree_token
 
-    token = asyncio.run(seed())
+    main_token, token = asyncio.run(seed())
     client = _client(tmp_path)
+    assert main_token != token
+    main_url = f"/t/{main_token}"
+    main_page = client.get(main_url)
+    assert main_page.status_code == 200 and "sub_a" not in main_page.text
+    main_only_feed = client.get(f"{main_url}/messages").json()
+    assert main_only_feed["links"] == []
+    assert [entry["text"] for entry in main_only_feed["entries"]] == ["main request"]
+    assert client.get(f"{main_url}/subagents/sub_a").status_code == 404
+    assert client.get(f"{main_url}/subagents/sub_a/messages").status_code == 404
+    assert client.get(f"{main_url}/messages", params={"run_id": "sub_a"}).status_code == 404
+
     root = f"/t/{token}"
     parent = f"{root}/subagents/sub_a"
     nested = f"{root}/subagents/sub_b"
@@ -297,6 +313,12 @@ def test_inspect_chats_opens_the_admin_transcript_without_a_share_token(tmp_path
     assert 'id="feed"' in shell and 'id="think-toggle"' in shell
     assert "private chat" not in shell and "private task" not in shell
     assert client.get(f"{path}/messages?{query}").status_code == 401
+    assert (
+        client.get(
+            f"{path}/messages?{query}", headers={"Authorization": "Bearer invalid"}
+        ).status_code
+        == 401
+    )
     feed = client.get(f"{path}/messages?{query}", headers=headers).json()
     assert [entry["text"] for entry in feed["entries"]] == ["private chat"]
     child = feed["links"][1]["url"]
@@ -309,6 +331,41 @@ def test_inspect_chats_opens_the_admin_transcript_without_a_share_token(tmp_path
         ]
     ] == ["private task"]
     assert client.get("/t/sub_admin/messages").status_code == 404
+
+
+@pytest.mark.parametrize(("setup_complete", "has_password"), [(False, True), (True, False)])
+def test_private_inspection_requires_a_configured_admin_login(
+    tmp_path, setup_complete, has_password
+) -> None:
+    async def seed():
+        history = _history(tmp_path)
+        await history.add_turn("telegram", "u1", "user", "restored message", "c1")
+        run = SubagentRun(
+            run_id="sub_restored",
+            agent="Ada",
+            task="restored task",
+            origin_channel="telegram",
+            origin_user_id="u1",
+            origin_chat_id="c1",
+        )
+        await history.start_subagent_chat(run)
+        await history.save_subagent_payload(run.run_id, {"system": "restored prompt"})
+
+    asyncio.run(seed())
+    with _client(tmp_path, setup_complete=setup_complete, has_password=has_password) as client:
+        query = "channel=telegram&user_id=u1&chat_id=c1&run_id=sub_restored"
+        shell = client.get(f"/admin/chat?{query}")
+        assert shell.status_code == 200
+        assert "restored task" not in shell.text
+        for path in (
+            "/partials/chats",
+            "/partials/inspect",
+            "/partials/subagent-runs",
+            f"/admin/chat/messages?{query}",
+            f"/inspect/payload?{query}",
+        ):
+            assert client.get(path).status_code == 401
+            assert client.get(path, headers={"Authorization": "Bearer secret"}).status_code == 401
 
 
 # ── Classification details ──────────────────────────────────────────────────
@@ -374,7 +431,7 @@ def test_strip_preamble_leaves_ordinary_messages_alone() -> None:
 # ── Telegram command ────────────────────────────────────────────────────────
 
 
-def test_weburl_command_replies_with_the_stable_link(tmp_path) -> None:
+def test_weburl_command_replies_with_stable_links_for_each_scope(tmp_path) -> None:
     async def go():
         history = _history(tmp_path)
         ch = object.__new__(TelegramChannel)
@@ -390,14 +447,22 @@ def test_weburl_command_replies_with_the_stable_link(tmp_path) -> None:
             message=msg,
             effective_chat=SimpleNamespace(id=100, type="private"),
         )
-        await ch._on_weburl_command(update, None)
-        await ch._on_weburl_command(update, None)
+        for args in ([], [], ["subagents"], ["subagents"], ["unknown"]):
+            await ch._on_weburl_command(update, SimpleNamespace(args=args))
 
-        urls = [call.args[0] for call in msg.reply_text.await_args_list]
-        assert urls[0] == urls[1]  # same token on a second call
-        token = urls[0].rsplit("/t/", 1)[1]
-        assert await history.resolve_web_token(token) == ("telegram", "7", "100")
-        assert "localhost" not in urls[0]
+        main, main_repeat, tree, tree_repeat, invalid = [
+            call.args[0] for call in msg.reply_text.await_args_list
+        ]
+        assert main == main_repeat and tree == tree_repeat
+        assert "localhost" not in main
+        assert "delegated tasks and tool results" in tree
+        assert invalid == "Use /weburl or /weburl subagents."
+        assert await history.resolve_web_token(main.splitlines()[1].split("/t/")[1]) == WebShare(
+            ("telegram", "7", "100"), False
+        )
+        assert await history.resolve_web_token(tree.splitlines()[1].split("/t/")[1]) == WebShare(
+            ("telegram", "7", "100"), True
+        )
 
     asyncio.run(go())
 
@@ -415,7 +480,8 @@ def test_weburl_command_respects_the_permission_gate(tmp_path) -> None:
             message=msg,
             effective_chat=SimpleNamespace(id=100, type="private"),
         )
-        await ch._on_weburl_command(update, None)
+        await ch._on_weburl_command(update, SimpleNamespace(args=[]))
+        await ch._on_weburl_command(update, SimpleNamespace(args=["subagents"]))
         msg.reply_text.assert_not_awaited()
 
     asyncio.run(go())

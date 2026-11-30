@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import logging
 import secrets
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -70,6 +71,13 @@ CREATE TABLE IF NOT EXISTS web_tokens (
     user_id TEXT NOT NULL,
     chat_id TEXT NOT NULL DEFAULT '',
     created_at DATETIME DEFAULT (datetime('now')),
+    UNIQUE (channel, user_id, chat_id)
+);
+CREATE TABLE IF NOT EXISTS web_subagent_tokens (
+    token TEXT PRIMARY KEY,
+    channel TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
     UNIQUE (channel, user_id, chat_id)
 );
 CREATE TABLE IF NOT EXISTS subagent_chats (
@@ -130,6 +138,12 @@ def _session_transcript_rows(rows: list) -> list[dict[str, Any]]:
         {"id": rid, "source": "session", "role": "", "payload": _loads(payload), "created_at": at}
         for rid, payload, at in rows
     ]
+
+
+@dataclass(frozen=True)
+class WebShare:
+    origin: tuple[str, str, str]
+    include_subagents: bool
 
 
 class ConversationHistory:
@@ -584,13 +598,19 @@ class ConversationHistory:
 
         Two kinds of reference move: the ``chat_agent.agent`` binding value,
         and the ``telegram:<slug>`` channel that a per-agent bot's turns,
-        session, and binding rows are stored under (#29).
+        session, subagent history, and binding rows are stored under (#29).
         """
         await self._ensure_schema()
         old_ch, new_ch = f"telegram:{old}", f"telegram:{new}"
         async with aiosqlite.connect(self.db_path) as db:
             await db.execute("UPDATE chat_agent SET agent = ? WHERE agent = ?", (new, old))
-            tables = ("conversation_turns", "session_messages", "session_system", "chat_agent")
+            tables = (
+                "conversation_turns",
+                "session_messages",
+                "session_system",
+                "chat_agent",
+                "subagent_chats",
+            )
             for table in tables:
                 await db.execute(
                     f"UPDATE {table} SET channel = ? WHERE channel = ?",  # noqa: S608
@@ -604,44 +624,45 @@ class ConversationHistory:
     # Read-only web transcript — share tokens + raw rows (/weburl)
     # -------------------------------------------------------------------
 
-    async def web_token(self, channel: str, user_id: str, chat_id: str = "") -> str:
-        """Return this context's web-transcript token, minting one on first call.
-
-        The token *is* the authentication for ``/t/<token>`` — 32 urlsafe bytes,
-        unguessable — so it is minted once and reused, keeping the link stable
-        across repeated ``/weburl`` calls. Kept here rather than in its own store
-        because it is keyed by exactly the (channel, user_id, chat_id) triple this
-        table set is already keyed by.
-        """
+    async def web_token(
+        self, channel: str, user_id: str, chat_id: str = "", *, include_subagents: bool = False
+    ) -> str:
+        """Return a stable bearer token for this conversation and sharing scope."""
         await self._ensure_schema()
+        table = "web_subagent_tokens" if include_subagents else "web_tokens"
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
-                "SELECT token FROM web_tokens WHERE channel = ? AND user_id = ? AND chat_id = ?",
+                f"SELECT token FROM {table} WHERE channel = ? AND user_id = ? AND chat_id = ?",  # noqa: S608
                 (channel, user_id, chat_id),
             )
             row = await cursor.fetchone()
             if row:
-                return str(row[0])
-            token = secrets.token_urlsafe(32)
-            await db.execute(
-                "INSERT INTO web_tokens (token, channel, user_id, chat_id) VALUES (?, ?, ?, ?)",
-                (token, channel, user_id, chat_id),
-            )
+                return row[0]
+            # Concurrent first shares for the same scope must return the same token.
+            async with db.execute(
+                f"INSERT INTO {table} (token, channel, user_id, chat_id) VALUES (?, ?, ?, ?) "  # noqa: S608
+                "ON CONFLICT (channel, user_id, chat_id) DO UPDATE SET "
+                f"token = {table}.token RETURNING token",
+                (secrets.token_urlsafe(32), channel, user_id, chat_id),
+            ) as cursor:
+                (token,) = await cursor.fetchone()
             await db.commit()
         return token
 
-    async def resolve_web_token(self, token: str) -> tuple[str, str, str] | None:
-        """The (channel, user_id, chat_id) a web token opens, or None if unknown."""
+    async def resolve_web_token(self, token: str) -> WebShare | None:
+        """Resolve a bearer token to its conversation and sharing scope."""
         if not token:
             return None
         await self._ensure_schema()
         async with aiosqlite.connect(self.db_path) as db:
             cursor = await db.execute(
-                "SELECT channel, user_id, chat_id FROM web_tokens WHERE token = ?",
-                (token,),
+                "SELECT channel, user_id, chat_id, 0 FROM web_tokens WHERE token = ? "
+                "UNION ALL "
+                "SELECT channel, user_id, chat_id, 1 FROM web_subagent_tokens WHERE token = ?",
+                (token, token),
             )
             row = await cursor.fetchone()
-        return (row[0], row[1], row[2]) if row else None
+        return WebShare((row[0], row[1], row[2]), bool(row[3])) if row else None
 
     # -------------------------------------------------------------------
     # Subagent chats — independent message streams under the originating chat
@@ -649,19 +670,26 @@ class ConversationHistory:
 
     async def start_subagent_chat(self, run: SubagentRun) -> None:
         await self._ensure_schema()
+        origin = (run.origin_channel, run.origin_user_id, run.origin_chat_id)
         async with aiosqlite.connect(self.db_path) as db:
-            await db.execute(
+            # Check in the INSERT itself so /new and nested spawns cannot race.
+            async with db.execute(
                 "INSERT INTO subagent_chats (run_id, channel, user_id, chat_id, label, task) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "SELECT ?, ?, ?, ?, ?, ? WHERE ? = '' OR EXISTS ("
+                "SELECT 1 FROM subagent_chats "
+                "WHERE run_id = ? AND channel = ? AND user_id = ? AND chat_id = ?)",
                 (
                     run.run_id,
-                    run.origin_channel,
-                    run.origin_user_id,
-                    run.origin_chat_id,
+                    *origin,
                     run.label or run.agent or run.run_id,
                     run.task,
+                    run.parent_run_id,
+                    run.parent_run_id,
+                    *origin,
                 ),
-            )
+            ) as cursor:
+                if cursor.rowcount == 0:
+                    return
             await db.execute(
                 "INSERT INTO subagent_messages (run_id, message) VALUES (?, ?)",
                 (run.run_id, json.dumps({"role": "user", "content": run.task})),

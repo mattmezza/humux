@@ -61,7 +61,7 @@ from core.wacli import WacliManager
 
 if TYPE_CHECKING:
     from core.agent import AgentCore
-    from core.history import ConversationHistory
+    from core.history import ConversationHistory, WebShare
     from core.secret_store import SecretStore
     from core.skills import SkillsStore
 
@@ -1361,7 +1361,12 @@ _STT_TEST_SAMPLE = Path(__file__).resolve().parent.parent / "voice/samples/test-
 _bearer = HTTPBearer(auto_error=False)
 
 
-def _make_auth_dependency(config_store: ConfigStore, secret_store: SecretStore | None = None):
+def _make_auth_dependency(
+    config_store: ConfigStore,
+    secret_store: SecretStore | None = None,
+    *,
+    require_configured_login: bool = False,
+):
     """Return a FastAPI dependency that validates the admin API key.
 
     On a successful auth, if the agent secrets vault is still locked, the
@@ -1373,18 +1378,19 @@ def _make_auth_dependency(config_store: ConfigStore, secret_store: SecretStore |
         credentials: HTTPAuthorizationCredentials | None = Depends(_bearer),
     ) -> None:
         setup_complete = await config_store.is_setup_complete()
-        if not setup_complete:
+        configured = (
+            setup_complete
+            and await config_store.get("admin.password_hash")
+            and await config_store.get("admin.password_salt")
+        )
+        if not require_configured_login and not configured:
             return
 
-        password_hash = await config_store.get("admin.password_hash")
-        password_salt = await config_store.get("admin.password_salt")
-        if not password_hash or not password_salt:
-            return
-
-        if not credentials:
-            raise HTTPException(status_code=401, detail="Invalid or missing API key")
-
-        if not await config_store.verify_admin_password(credentials.credentials):
+        if (
+            not configured
+            or not credentials
+            or not await config_store.verify_admin_password(credentials.credentials)
+        ):
             raise HTTPException(status_code=401, detail="Invalid or missing API key")
 
         # Auth passed — unseal the agent vault if it isn't already.
@@ -1478,23 +1484,28 @@ def create_admin_app(
         )
 
     auth = _make_auth_dependency(config_store, secret_store)
+    private_read_auth = _make_auth_dependency(
+        config_store, secret_store, require_configured_login=True
+    )
 
-    # A public share token grants access to one conversation and its subagent
-    # runs. The admin viewer serves the same UI with bearer-authenticated data.
-    async def _shared_chat(token: str) -> tuple[ConversationHistory, tuple[str, str, str]]:
+    # Public shares explicitly opt in to subagent runs. The admin viewer serves
+    # the same UI with bearer-authenticated data.
+    async def _shared_chat(token: str) -> tuple[ConversationHistory, WebShare]:
         history = await _history_from_config(config_store)
-        origin = await history.resolve_web_token(token)
-        if origin is None:
+        share = await history.resolve_web_token(token)
+        if share is None:
             raise HTTPException(404, "Chat not found")
-        return history, origin
+        return history, share
 
     async def _transcript_metadata(
         history: ConversationHistory,
         origin: tuple[str, str, str],
         run_id: str,
         token: str = "",
+        *,
+        include_subagents: bool,
     ) -> tuple[str, list[dict]]:
-        runs = await history.list_subagent_chats(origin)
+        runs = await history.list_subagent_chats(origin) if include_subagents else []
         selected = next((run for run in runs if run["run_id"] == run_id), None)
         if run_id and selected is None:
             raise HTTPException(404, "Subagent chat not found")
@@ -1527,8 +1538,12 @@ def create_admin_app(
         run_id: str,
         after: int,
         token: str = "",
+        *,
+        include_subagents: bool,
     ) -> JSONResponse:
-        name, links = await _transcript_metadata(history, origin, run_id, token)
+        name, links = await _transcript_metadata(
+            history, origin, run_id, token, include_subagents=include_subagents
+        )
         rows = (
             await history.subagent_transcript_rows(run_id, after=after)
             if run_id
@@ -1547,16 +1562,20 @@ def create_admin_app(
     @app.get("/t/{token}", response_model=None)
     @app.get("/t/{token}/subagents/{run_id}", response_model=None)
     async def transcript_page(token: str, run_id: str = "") -> Response:
-        history, origin = await _shared_chat(token)
-        name, links = await _transcript_metadata(history, origin, run_id, token)
+        history, share = await _shared_chat(token)
+        name, links = await _transcript_metadata(
+            history, share.origin, run_id, token, include_subagents=share.include_subagents
+        )
         path = f"/t/{token}/subagents/{run_id}" if run_id else f"/t/{token}"
         return _render_transcript(f"{path}/messages", agent_name=name, links=links)
 
     @app.get("/t/{token}/messages", response_model=None)
     @app.get("/t/{token}/subagents/{run_id}/messages", response_model=None)
     async def transcript_messages(token: str, run_id: str = "", after: int = 0) -> Response:
-        history, origin = await _shared_chat(token)
-        return await _transcript_feed(history, origin, run_id, after, token)
+        history, share = await _shared_chat(token)
+        return await _transcript_feed(
+            history, share.origin, run_id, after, token, include_subagents=share.include_subagents
+        )
 
     @app.get("/admin/chat")
     async def admin_transcript_page(
@@ -1567,12 +1586,14 @@ def create_admin_app(
         query = _chat_query((channel, user_id, chat_id), run_id)
         return _render_transcript(f"/admin/chat/messages?{query}", admin=True)
 
-    @app.get("/admin/chat/messages", dependencies=[Depends(auth)])
+    @app.get("/admin/chat/messages", dependencies=[Depends(private_read_auth)])
     async def admin_transcript_messages(
         channel: str = "", user_id: str = "", chat_id: str = "", run_id: str = "", after: int = 0
     ) -> JSONResponse:
         history = await _history_from_config(config_store)
-        return await _transcript_feed(history, (channel, user_id, chat_id), run_id, after)
+        return await _transcript_feed(
+            history, (channel, user_id, chat_id), run_id, after, include_subagents=True
+        )
 
     async def _resolved_config():
         """Export the Config with ``${vault:NAME}`` references resolved.
@@ -3417,7 +3438,7 @@ def create_admin_app(
             g["runs"].append(r)
         return groups
 
-    @app.get("/partials/subagent-runs", dependencies=[Depends(auth)])
+    @app.get("/partials/subagent-runs", dependencies=[Depends(private_read_auth)])
     async def partial_subagent_runs(channel: str = "", chat_id: str = "") -> HTMLResponse:
         """Subagent runs card grid — polled by the Inspect tab for live status.
 
@@ -4596,13 +4617,11 @@ def create_admin_app(
         """Inspect tab wrapper for Context, Chats and Logs."""
         return _render_partial("partials/inspect_tabs.html")
 
-    @app.get("/partials/chats", dependencies=[Depends(auth)])
+    @app.get("/partials/chats", dependencies=[Depends(private_read_auth)])
     async def partial_chats() -> HTMLResponse:
         history = await _history_from_config(config_store)
         chats = await history.list_chats(include_subagents=True)
-        telegram_chats = [
-            chat for chat in chats if chat["channel"].split(":", 1)[0] == "telegram"
-        ]
+        telegram_chats = [chat for chat in chats if chat["channel"].split(":", 1)[0] == "telegram"]
         await _resolve_chat_titles(agent_state.agent, telegram_chats)
         subagents = collections.defaultdict(list)
         for run in await history.list_subagent_chats():
@@ -4615,15 +4634,17 @@ def create_admin_app(
             origin = (chat["channel"], chat["user_id"], chat["chat_id"])
             chat["url"] = _admin_chat_url(origin)
             chat["last_active_h"] = _humanize_ts(chat["last_active"], now, tz)
-        return _render_partial("partials/chats.html", chats=chats, subagents=subagents)
+        response = _render_partial("partials/chats.html", chats=chats, subagents=subagents)
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
-    @app.get("/partials/inspect", dependencies=[Depends(auth)])
+    @app.get("/partials/inspect", dependencies=[Depends(private_read_auth)])
     async def partial_inspect() -> HTMLResponse:
         """Inspect tab partial — active contexts (most-recently-active first) and
         a master/detail view of the exact payload last sent to the LLM (#99)."""
         return await _inspect_partial()
 
-    @app.get("/inspect/payload", dependencies=[Depends(auth)])
+    @app.get("/inspect/payload", dependencies=[Depends(private_read_auth)])
     async def inspect_payload(
         channel: str = "", user_id: str = "", chat_id: str = "", run_id: str = ""
     ) -> HTMLResponse:

@@ -4809,7 +4809,10 @@ class AgentCore:
         the note also covers nested spawns — the user sees the tree grow and can
         cancel any of it via /subagents. Fan-out children are skipped: their
         group note already names every label."""
-        await self.history.start_subagent_chat(run)
+        try:
+            await self.history.start_subagent_chat(run)
+        except Exception:
+            log.exception("Failed to start transcript for subagent %s", run.run_id)
         self.subagents.register(run)
         parent_run = self.subagents.get(run.parent_run_id) if run.parent_run_id else None
         if parent_run and run.run_id not in parent_run.children:
@@ -4873,6 +4876,12 @@ class AgentCore:
             contacts_accounts=narrow_accounts(p_contacts, requested.contacts_accounts),
         )
 
+    async def _record_subagent_messages(self, run: SubagentRun, messages: list[dict]) -> None:
+        try:
+            await self.history.append_subagent_messages(run.run_id, messages)
+        except Exception:
+            log.exception("Failed to record messages for subagent %s", run.run_id)
+
     async def _run_subagent_loop(
         self, task: str, child_agent: Agent | None, child_state: dict, run: SubagentRun
     ) -> str:
@@ -4902,7 +4911,7 @@ class AgentCore:
         try:
             if run.continuations:
                 # Only checkpoint once the continuation's cancellable task is attached.
-                await self.history.append_subagent_messages(run.run_id, [run.messages[-1]])
+                await self._record_subagent_messages(run, [run.messages[-1]])
             with subagent_stream(stream_label, fallback=run.agent):
                 # Per-chat concurrency gate: only a top-level (depth-1) run holds
                 # a slot — a nested child runs under its parent's slot, else a
@@ -5000,7 +5009,7 @@ class AgentCore:
                 tools=cast(Any, turn_tools),
             )
             assistant = llm.assistant_message(reply)
-            await self.history.append_subagent_messages(run.run_id, [assistant])
+            await self._record_subagent_messages(run, [assistant])
             return reply, assistant
 
         async def record_tool_results(
@@ -5009,8 +5018,8 @@ class AgentCore:
             messages.append(assistant)
             messages.extend(llm.tool_result_messages(results))
             names = {call.id: call.name for call in calls}
-            await self.history.append_subagent_messages(
-                run.run_id,
+            await self._record_subagent_messages(
+                run,
                 [
                     {
                         "role": "tool",
