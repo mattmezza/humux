@@ -89,12 +89,12 @@ def _session_entries(msg: dict, names: dict[str, str]) -> list[dict]:
     role = str(msg.get("role") or "")
     if role == "system":
         return []  # never surfaced, defence in depth
-    if role == "tool":  # OpenAI-family tool result
+    if role == "tool":  # OpenAI-family or subagent transcript tool result
         call_id = str(msg.get("tool_call_id") or "")
         return [
             {
                 "kind": "tool_result",
-                "name": names.get(call_id, ""),
+                "name": msg.get("name") or names.get(call_id, ""),
                 "text": _truncate(_block_text(msg.get("content"))),
             }
         ]

@@ -34,6 +34,7 @@ from core.job_store import JobStore
 from core.llm import (
     PROVIDER_API_ERRORS,
     LLMClient,
+    LLMResponse,
     LLMToolCall,
     model_supports_vision,
     reset_capture_context,
@@ -4741,7 +4742,7 @@ class AgentCore:
         else:
             child_agent = self._narrow_agent(requested, parent_state)
 
-        run_id = f"sub_{uuid.uuid4().hex[:8]}"
+        run_id = f"sub_{uuid.uuid4().hex[:16]}"
         child_state = self._new_request_state(
             child_agent,
             depth=parent_depth + 1,
@@ -4808,6 +4809,10 @@ class AgentCore:
         the note also covers nested spawns — the user sees the tree grow and can
         cancel any of it via /subagents. Fan-out children are skipped: their
         group note already names every label."""
+        try:
+            await self.history.start_subagent_chat(run)
+        except Exception:
+            log.exception("Failed to start transcript for subagent %s", run.run_id)
         self.subagents.register(run)
         parent_run = self.subagents.get(run.parent_run_id) if run.parent_run_id else None
         if parent_run and run.run_id not in parent_run.children:
@@ -4871,6 +4876,12 @@ class AgentCore:
             contacts_accounts=narrow_accounts(p_contacts, requested.contacts_accounts),
         )
 
+    async def _record_subagent_messages(self, run: SubagentRun, messages: list[dict]) -> None:
+        try:
+            await self.history.append_subagent_messages(run.run_id, messages)
+        except Exception:
+            log.exception("Failed to record messages for subagent %s", run.run_id)
+
     async def _run_subagent_loop(
         self, task: str, child_agent: Agent | None, child_state: dict, run: SubagentRun
     ) -> str:
@@ -4885,7 +4896,8 @@ class AgentCore:
         # the 4-tuple key means it can't clobber the parent's last-sent payload,
         # and a fan-out's children each stay individually inspectable.
         cap_token = set_capture_context(
-            (run.origin_channel, run.origin_user_id, run.origin_chat_id, run.run_id)
+            (run.origin_channel, run.origin_user_id, run.origin_chat_id, run.run_id),
+            persist=lambda payload: self.history.save_subagent_payload(run.run_id, payload),
         )
         # Attribute the subagent's token usage to the child agent (#199 flw) so its
         # (often heavy) generate() calls don't land in the parent's bucket or, for a
@@ -4897,6 +4909,9 @@ class AgentCore:
         base_label = run.label or run.agent
         stream_label = f"{base_label}#{run.run_id[4:8]}" if base_label else run.run_id
         try:
+            if run.continuations:
+                # Only checkpoint once the continuation's cancellable task is attached.
+                await self._record_subagent_messages(run, [run.messages[-1]])
             with subagent_stream(stream_label, fallback=run.agent):
                 # Per-chat concurrency gate: only a top-level (depth-1) run holds
                 # a slot — a nested child runs under its parent's slot, else a
@@ -4984,13 +4999,39 @@ class AgentCore:
                 str(origin.get("chat_id", "")),
             )
         )
-        response = await llm.generate(
-            model=model,
-            max_tokens=max_tokens,
-            system=system,
-            messages=messages,
-            tools=cast(Any, tools),
-        )
+
+        async def generate(turn_tools: list[dict]) -> tuple[LLMResponse, dict]:
+            reply = await llm.generate(
+                model=model,
+                max_tokens=max_tokens,
+                system=system,
+                messages=messages,
+                tools=cast(Any, turn_tools),
+            )
+            assistant = llm.assistant_message(reply)
+            await self._record_subagent_messages(run, [assistant])
+            return reply, assistant
+
+        async def record_tool_results(
+            assistant: dict, calls: list[LLMToolCall], results: list[dict]
+        ) -> None:
+            messages.append(assistant)
+            messages.extend(llm.tool_result_messages(results))
+            names = {call.id: call.name for call in calls}
+            await self._record_subagent_messages(
+                run,
+                [
+                    {
+                        "role": "tool",
+                        "tool_call_id": result["tool_use_id"],
+                        "name": names.get(result["tool_use_id"], ""),
+                        "content": result["content"],
+                    }
+                    for result in results
+                ],
+            )
+
+        response, assistant = await generate(tools)
         steps = 0
         tokens = self._usage_total(response.usage)
         run.tokens_used = tokens
@@ -5040,15 +5081,8 @@ class AgentCore:
                             "content": json.dumps(result),
                         }
                     )
-            messages.append(llm.assistant_message(response))
-            messages.extend(llm.tool_result_messages(tool_results))
-            response = await llm.generate(
-                model=model,
-                max_tokens=max_tokens,
-                system=system,
-                messages=messages,
-                tools=cast(Any, tools),
-            )
+            await record_tool_results(assistant, response.tool_calls, tool_results)
+            response, assistant = await generate(tools)
             spent = self._usage_total(response.usage)
             tokens += spent
             run.tokens_used = tokens
@@ -5064,22 +5098,19 @@ class AgentCore:
             # the run gathered (the findings live only in the local `messages`). One
             # wrap-up round with no tools forces prose, turning a spent budget into a
             # usable partial answer. Charged like any other round.
-            messages.append(llm.assistant_message(response))
-            messages.extend(
-                llm.tool_result_messages(
-                    [
-                        {
-                            "type": "tool_result",
-                            "tool_use_id": call.id,
-                            "content": json.dumps({"error": _BUDGET_WRAPUP_NOTICE}),
-                        }
-                        for call in response.tool_calls
-                    ]
-                )
+            await record_tool_results(
+                assistant,
+                response.tool_calls,
+                [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": call.id,
+                        "content": json.dumps({"error": _BUDGET_WRAPUP_NOTICE}),
+                    }
+                    for call in response.tool_calls
+                ],
             )
-            wrap = await llm.generate(
-                model=model, max_tokens=max_tokens, system=system, messages=messages, tools=[]
-            )
+            wrap, wrap_message = await generate([])
             spent = self._usage_total(wrap.usage)
             tokens += spent
             run.tokens_used = tokens
@@ -5088,7 +5119,7 @@ class AgentCore:
             if pool is not None:
                 pool.charge(spent)
             text = wrap.text or text
-            messages.append(llm.assistant_message(wrap))
+            messages.append(wrap_message)
         # stopped_reason is a field the calling model can act on (retry, size up,
         # accept partial); the text suffix stays too — belt and braces.
         if aborted:

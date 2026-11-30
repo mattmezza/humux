@@ -83,11 +83,15 @@ Manage every agent on one tab (#115). Each is a card with its own character, ski
 
 ### Inspect
 
-The last tab — a developer view of every active context, laid out **master/detail**. The left pane lists each conversation by `channel · user · chat`, **most recently used first**, with a relative "last active" time; the one you just messaged floats to the top. [Subagent](/docs/subagents) runs are listed too, by run id, alongside the main chats. Filter the list by channel, user, or chat. Selecting a context loads its detail on the right (the most recent context is selected automatically).
+Inspect has three tabs. **Context** shows the latest model request and live subagent status. **Chats** lists conversations and their [subagent](/docs/subagents) runs. **Logs** shows runtime logs.
 
-The detail pane shows the **exact payload the agent last sent to the model** for that context — the assembled system prompt/identity, the full tool definitions, and the history window rendered as a transcript, plus the model and `max_tokens`. The transcript is role-badged message cards: tool calls with pretty-printed arguments, results paired back to their call by id with an output preview, and model reasoning in its own collapsed block (both the Anthropic `thinking` blocks and the OpenAI-family `reasoning_content` field). The system prompt and the tool schemas show their **size**, which is the point of the screen — that is where the prompt budget actually goes. A **Context usage** meter shows the real prompt size the provider reported for that request against the model's context window — e.g. `12,480 / 200,000 tokens — 6.2% of context window` — so you can see how close a conversation is to its limit at a glance (the bar turns amber past 70% and red past 90%). The window comes from the same per-model map that drives compaction; unknown models fall back to the compaction context-window setting. A **Raw JSON** section gives the verbatim serialized request for power users (base64 image bytes are elided so the view stays light).
+In **Context**, the left pane lists main chats by `channel · user · chat`, most recently used first, and subagents by run ID. Filter the list by channel, user, or chat. The most recent context is selected automatically.
 
-This is the real inference payload, captured in memory at send time, so it shows exactly what ran — no guessing. It is empty until a context has had a turn since the agent started, and reselecting a context refreshes to the latest. Subagent runs are captured too — each run's last-sent payload is inspectable per run id, the same way a chat's is. The view is admin-only and shows the payload verbatim; the assembled prompt references secrets by name, not value. The page is responsive at phone width.
+The detail pane shows the **exact payload the agent last sent to the model** for that context, including the system prompt, tool schemas, model, `max_tokens`, and message history. Tool results are paired with their calls, and Anthropic and OpenAI-family reasoning opens in a collapsed block. The system prompt and tool schemas show their size. A **Context usage** meter compares the real prompt size reported by the provider with the model's context window. For example, `12,480 / 200,000 tokens` occupies `6.2%` of that window. The meter turns amber past 70% and red past 90%. Unknown models use the compaction context-window setting. **Raw JSON** shows the serialized request with base64 image bytes elided.
+
+Main-chat requests are captured in memory and appear after the first turn since startup. Each subagent's latest request and transcript are saved in the history database and remain available after an agent restart. Reselect a context to see its latest request.
+
+In **Chats**, open a main chat or expand its subagents and open a run. Both use the live transcript viewer, with a picker to switch between the main chat and its subagents. The chat list, transcripts, and Context details require a configured admin login. Opening a chat here does not create a share link.
 
 Above the context list sits the **live subagent runs** panel, refreshed every
 three seconds. Live [subagent](/docs/subagents) runs get a card each (agent,
@@ -175,43 +179,41 @@ chain-of-thought lines render in a distinct style.
 
 ## Live transcript (`/weburl`)
 
-Send **`/weburl`** in any Telegram chat with the agent and it replies with a link
-to a read-only web page showing that conversation, updating as it happens:
+Send **`/weburl`** in Telegram for a read-only link to the live main chat.
+Send **`/weburl subagents`** for a separate link that also includes the subagent
+runs. Each run has its own page, and the transcript picker switches between the
+main chat and its runs.
 
 ```
 https://your-agent.example/t/<token>
 ```
 
-- **One link per conversation** — the token maps to exactly one
-  (channel, user, chat) triple, so a group, a DM, and a forum topic each get their
-  own page and none of them can see the others' messages. Asking again returns the
-  **same** link rather than invalidating the old one.
-- **The token is the credential** — 32 unguessable url-safe bytes, no login, no
-  admin API key. The page is served with `no-store` and `X-Robots-Tag: noindex`,
-  but anyone holding the URL can read that conversation, so share it deliberately.
-  `/weburl` itself is gated by the same per-chat permissions as any other action,
-  so only people who may talk to the bot there can mint the link.
+- **One link per conversation and scope** — the token maps to a channel, user,
+  and chat. Repeating the same command returns the same link. Previously issued
+  `/weburl` links continue to show only the main chat.
+- **The token is the credential** — anyone with the link can read the live
+  transcript within its scope. A `/weburl subagents` link also exposes past and
+  future delegated tasks and tool results from that chat. Both commands use the
+  bot's per-chat permissions. Public transcript pages are served with
+  `no-store` and `X-Robots-Tag: noindex`.
 - **Read-only** — there is no way to send a message, change settings, or reach any
   other part of the admin app from it. The system prompt is never included.
-- **Reading view** — user turns as tinted bubbles, agent turns as plain prose with
-  light markdown (code blocks, bold/italic, links), automatic light/dark, and a small
-  floating pill at the bottom of the screen that says "updating live" — it greys out
-  and says "reconnecting…" while polling fails, and steps aside when the
-  "↓ new messages" pill appears. A share button in the top right copies the page link
-  to the clipboard.
+- **Reading view** — the transcript uses the dark Humux admin theme and groups
+  messages by date. On a phone, use **Switch** in the header to open another run.
+  On a wide screen, the conversation list stays alongside the transcript.
+  **Jump to latest** appears when you scroll up and changes to **New messages**
+  when more arrive. The top-right copy button copies the current page link.
 - **Progressive disclosure** — the agent's chain-of-thought and tool activity sit
-  between messages as muted one-line chips ("💭 thinking", "🔧 web_search (+2 more)").
+  between messages as collapsed sections ("Thinking", "web_search (+2 more)").
   Click one to expand reasoning as quiet prose and tool calls as a collapsible JSON
   tree — arguments and results render as an indented, colour-coded structure you can
   fold open a level at a time (nested objects start collapsed, showing `{…} 4 keys`),
   with long strings clipped behind a "more" toggle; non-JSON results stay as wrapped
-  monospace text. The primary reading flow stays clean. A **💭 thinking** toggle in
-  the top bar switches to always-expanded reasoning — every chip on the page opens,
-  and new ones arrive open — for when you are following the agent's work rather than
-  reading the conversation. It is a per-browser preference, remembered across visits
-  and private to whoever is looking. These only exist in `session`
-  history mode, which is what records the tool round-trips — in `injection` mode the
-  page shows the text turns and no chips.
+  monospace text. The **Thinking** toggle in the top bar opens all existing and
+  incoming reasoning sections. The browser remembers your preference across visits.
+  The main chat records tool round-trips in
+  `session` history mode and shows text turns in `injection` mode. Subagent
+  transcripts record tool activity in both modes.
 
 Set `HUMUX_BASE_URL` to the agent's public URL so the link is reachable from your
 phone; without it the reply points at `localhost` and says so.

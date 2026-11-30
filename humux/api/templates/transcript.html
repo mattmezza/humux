@@ -2,332 +2,106 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
-<title>{{ agent_name }}</title>
-<style>
-  :root {
-    color-scheme: light dark;
-    --page: #faf9f7;
-    --ink: #1b1a18;
-    --muted: #7d7a74;
-    --faint: #e6e3dd;
-    --bubble: #eeebe4;
-    --code: #f0ede6;
-    --accent: #3f7d58;
-    --shadow: 0 1px 2px rgba(0, 0, 0, .05);
-    --j-key: #5c6f8c;
-    --j-str: #3f7d58;
-    --j-num: #8a5c2e;
-    --j-bool: #7a5288;
-  }
-  @media (prefers-color-scheme: dark) {
-    :root {
-      --page: #1a1a1c;
-      --ink: #ecebe7;
-      --muted: #93908a;
-      --faint: #2e2e31;
-      --bubble: #2a2a2e;
-      --code: #232326;
-      --accent: #7fc79b;
-      --shadow: none;
-      --j-key: #93aac6;
-      --j-str: #7fc79b;
-      --j-num: #d3a877;
-      --j-bool: #bd9dd2;
-    }
-  }
-  * { box-sizing: border-box; }
-  html { -webkit-text-size-adjust: 100%; }
-  body {
-    margin: 0;
-    background: var(--page);
-    color: var(--ink);
-    font: 16px/1.6 system-ui, -apple-system, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
-    font-synthesis-weight: none;
-  }
-  a { color: var(--accent); }
-
-  header {
-    position: sticky;
-    top: 0;
-    z-index: 5;
-    background: color-mix(in srgb, var(--page) 88%, transparent);
-    backdrop-filter: saturate(1.6) blur(10px);
-    border-bottom: 1px solid var(--faint);
-  }
-  .bar {
-    max-width: 46rem;
-    margin: 0 auto;
-    padding: .85rem 1.25rem;
-    display: flex;
-    align-items: center;
-    gap: .6rem;
-  }
-  .brand { display:inline-flex; align-items:center; gap:.5rem; text-decoration:none; color:inherit; margin-right:auto; min-width:0; }
-  .name { font-weight:600; letter-spacing:-.01em; overflow-wrap:anywhere; min-width:0; }
-  .bar > button { flex-shrink:0; }
-  .brand:focus-visible { outline:2px solid var(--accent); outline-offset:2px; }
-  @media(max-width:400px) { .bar { padding:.85rem .6rem; gap:.4rem; } }
-  .share {
-    display: inline-flex;
-    align-items: center;
-    gap: .3rem;
-    font: inherit;
-    font-size: .72rem;
-    color: var(--muted);
-    background: none;
-    border: 1px solid var(--faint);
-    border-radius: 999px;
-    padding: .3rem .55rem;
-    cursor: pointer;
-    transition: color .15s, border-color .15s;
-  }
-  .share:hover { color: var(--ink); border-color: var(--muted); }
-  .share:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .share svg { width: 1rem; height: 1rem; display: block; }
-  .share .check, .share .copied-label { display: none; }
-  .share.copied { color: var(--accent); border-color: var(--accent); }
-  .share.copied .link { display: none; }
-  .share.copied .check, .share.copied .copied-label { display: block; }
-  .share[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
-
-  /* Live state — a quiet floating pill, out of the reading column. */
-  .live {
-    position: fixed;
-    left: 50%;
-    bottom: calc(1.25rem + env(safe-area-inset-bottom, 0px));
-    z-index: 4;
-    transform: translateX(-50%);
-    display: flex;
-    align-items: center;
-    gap: .4rem;
-    font-size: .7rem;
-    color: var(--muted);
-    background: color-mix(in srgb, var(--page) 78%, transparent);
-    backdrop-filter: saturate(1.4) blur(8px);
-    border: 1px solid var(--faint);
-    border-radius: 999px;
-    padding: .25rem .7rem;
-    pointer-events: none;
-    opacity: .9;
-    transition: opacity .2s;
-  }
-  #pill.show ~ .live { opacity: 0; }  /* new-messages pill wins the spot */
-  .dot {
-    width: .5rem;
-    height: .5rem;
-    border-radius: 50%;
-    background: var(--accent);
-    animation: pulse 2s ease-in-out infinite;
-  }
-  .live.down .dot { background: var(--muted); animation: none; }
-  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: .25; } }
-  @media (prefers-reduced-motion: reduce) { .dot { animation: none; } }
-
-  main {
-    max-width: 46rem;
-    margin: 0 auto;
-    padding: 2rem 1.25rem 6rem;
-  }
-  .empty {
-    color: var(--muted);
-    text-align: center;
-    padding: 6rem 1rem;
-    font-size: .95rem;
-  }
-
-  .turn { margin: 1.75rem 0; }
-  .turn.enter { animation: rise .28s ease-out both; }
-  @keyframes rise { from { opacity: 0; transform: translateY(.5rem); } to { opacity: 1; transform: none; } }
-  @media (prefers-reduced-motion: reduce) { .turn.enter { animation: none; } }
-
-  .turn.user { display: flex; flex-direction: column; align-items: flex-end; }
-  .turn.user .body {
-    background: var(--bubble);
-    border-radius: 1.15rem;
-    padding: .7rem 1.05rem;
-    max-width: 85%;
-    box-shadow: var(--shadow);
-  }
-  .turn.assistant .body { max-width: 100%; }
-  .body > :first-child { margin-top: 0; }
-  .body > :last-child { margin-bottom: 0; }
-  .body p { margin: .75em 0; overflow-wrap: anywhere; }
-  .time {
-    font-size: .7rem;
-    color: var(--muted);
-    margin: .35rem .3rem 0;
-    font-variant-numeric: tabular-nums;
-  }
-
-  code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: .875em;
-    background: var(--code);
-    padding: .12em .35em;
-    border-radius: .3rem;
-  }
-  pre {
-    background: var(--code);
-    border: 1px solid var(--faint);
-    border-radius: .6rem;
-    padding: .85rem 1rem;
-    overflow-x: auto;
-    margin: 1em 0;
-  }
-  pre code { background: none; padding: 0; font-size: .8125rem; line-height: 1.5; }
-
-  /* Progressive disclosure — reasoning + tool activity */
-  .aside { margin: 1.1rem 0; }
-  .chips { display: flex; flex-wrap: wrap; gap: .4rem; }
-  .chip {
-    font: inherit;
-    font-size: .75rem;
-    line-height: 1.4;
-    color: var(--muted);
-    background: none;
-    border: 1px solid var(--faint);
-    border-radius: 999px;
-    padding: .2rem .65rem;
-    cursor: pointer;
-    transition: border-color .15s, color .15s;
-  }
-  .chip:hover { color: var(--ink); border-color: var(--muted); }
-  .chip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .chip[aria-expanded="true"] { color: var(--ink); border-color: var(--muted); }
-  .panel {
-    display: grid;
-    grid-template-rows: 0fr;
-    transition: grid-template-rows .22s ease;
-  }
-  .panel.open { grid-template-rows: 1fr; }
-  .panel > .inner { overflow: hidden; }
-  .panel.open > .inner { overflow: visible; }
-  @media (prefers-reduced-motion: reduce) { .panel { transition: none; } }
-  .disclosure {
-    border-left: 2px solid var(--faint);
-    padding: .1rem 0 .1rem 1rem;
-    margin: .6rem 0 .2rem;
-  }
-  .think { font-style: italic; color: var(--muted); font-size: .9rem; }
-  .call { margin: .75rem 0; }
-  .call:first-child { margin-top: .35rem; }
-  .call-name {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: .8125rem;
-    color: var(--ink);
-  }
-  .call pre { margin: .35rem 0 0; font-size: .78rem; }
-  .call .label { font-size: .7rem; color: var(--muted); text-transform: uppercase; letter-spacing: .06em; }
-  .more {
-    font: inherit;
-    font-size: .72rem;
-    color: var(--accent);
-    background: none;
-    border: 0;
-    padding: .25rem 0 0;
-    cursor: pointer;
-  }
-  pre.clip { max-height: 11rem; overflow: hidden; }
-  pre.raw { white-space: pre-wrap; overflow-wrap: anywhere; }
-
-  /* JSON viewer — collapsible tree for tool arguments and results */
-  .json {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
-    font-size: .78rem;
-    line-height: 1.55;
-    background: var(--code);
-    border: 1px solid var(--faint);
-    border-radius: .6rem;
-    padding: .6rem .8rem;
-    margin: .35rem 0 0;
-  }
-  .jrow { white-space: pre-wrap; overflow-wrap: anywhere; }
-  .jkids { padding-left: 2ch; }
-  .jhead { cursor: pointer; }
-  .jhead:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: .25rem; }
-  .jtog { display: inline-block; width: 1.4ch; color: var(--muted); }
-  .jtog::before { content: "▾"; }
-  .jnode.collapsed > .jhead .jtog::before { content: "▸"; }
-  .jnode.collapsed > .jkids, .jnode.collapsed > .jclose { display: none; }
-  .jnode:not(.collapsed) > .jhead .jhint { display: none; }
-  .jhint, .jpunct { color: var(--muted); }
-  .jkey { color: var(--j-key); }
-  .jstr { color: var(--j-str); }
-  .jnum { color: var(--j-num); }
-  .jbool { color: var(--j-bool); }
-  .jnull { color: var(--muted); font-style: italic; }
-  .json .more { padding: 0 0 0 .4rem; vertical-align: baseline; }
-
-  #pill {
-    position: fixed;
-    left: 50%;
-    bottom: calc(1.25rem + env(safe-area-inset-bottom, 0px));
-    transform: translate(-50%, 1rem);
-    opacity: 0;
-    pointer-events: none;
-    transition: opacity .2s, transform .2s;
-    background: var(--ink);
-    color: var(--page);
-    border: 0;
-    border-radius: 999px;
-    padding: .5rem 1rem;
-    font: inherit;
-    font-size: .8rem;
-    cursor: pointer;
-    box-shadow: 0 4px 16px rgba(0, 0, 0, .18);
-  }
-  #pill.show { opacity: 1; transform: translate(-50%, 0); pointer-events: auto; }
-
-  @media (max-width: 32rem) {
-    main { padding: 1.25rem .9rem 5rem; }
-    .bar { padding: .75rem .9rem; }
-    .turn.user .body { max-width: 92%; }
-  }
-</style>
+<title>{{ agent_name }} · humux</title>
+<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
+<link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/transcript.css">
 </head>
 <body>
-<header>
-  <div class="bar">
-    <a href="https://humux.dev" class="brand" target="_blank" rel="noopener">
-      {% include "partials/brand_logo.html" %}
-      <span class="name">{{ agent_name }}</span>
-    </a>
-    <button class="share" id="think-toggle" type="button" aria-pressed="false"
-            title="Always expand thinking">💭 thinking</button>
-    <button class="share" id="share" type="button" aria-label="Copy link to this page">
-      <svg class="link" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
-           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M10 13.5a4 4 0 0 0 5.7.3l3-3a4 4 0 0 0-5.7-5.7L11.6 6.5"/>
-        <path d="M14 10.5a4 4 0 0 0-5.7-.3l-3 3a4 4 0 0 0 5.7 5.7l1.4-1.4"/>
-      </svg>
-      <svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
-           stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M5 12.5 10 17.5 19 7"/>
-      </svg>
-      <span class="copied-label">Copied</span>
-    </button>
+<header class="transcript-header">
+  <div class="brand-bar">
+    <div class="bar">
+      <a href="https://humux.dev" class="brand" target="_blank" rel="noopener">
+        {% include "partials/brand_logo.html" %}
+        <span>humux</span>
+      </a>
+      <div class="actions">
+        <button class="action" id="think-toggle" type="button" aria-pressed="false"
+                aria-label="Always expand thinking" title="Always expand thinking">Thinking</button>
+        <button class="action share" id="share" type="button"
+                aria-label="Copy link to this page" title="Copy link to this page">
+          <svg class="link" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"
+               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M10 13.5a4 4 0 0 0 5.7.3l3-3a4 4 0 0 0-5.7-5.7L11.6 6.5"/>
+            <path d="M14 10.5a4 4 0 0 0-5.7-.3l-3 3a4 4 0 0 0 5.7 5.7l1.4-1.4"/>
+          </svg>
+          <svg class="check" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"
+               stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M5 12.5 10 17.5 19 7"/>
+          </svg>
+          <span class="share-text" id="share-label">Copy link</span>
+        </button>
+        <span class="sr-only" id="share-status" role="status"></span>
+      </div>
+    </div>
   </div>
 </header>
+<div class="workspace">
+  <aside class="conversation">
+    <div class="conversation-bar">
+      {% if admin %}
+      <a href="/admin?tab=inspect&amp;inspectsub=chats" class="action back"
+         aria-label="Back to Chats" title="Back to Chats">
+        <span aria-hidden="true">←</span><span class="back-text">Chats</span>
+      </a>
+      {% endif %}
+      <div class="identity">
+        <h1 class="chat-name" id="chat-name">{{ agent_name }}</h1>
+        <div class="live pending" id="live" role="status">
+          <span class="dot" aria-hidden="true"></span><span id="live-label">Connecting…</span>
+        </div>
+      </div>
+      <button class="action picker-toggle" id="chat-picker" type="button"
+              aria-label="Switch conversation" aria-controls="chat-nav" aria-expanded="false"{% if not links %} hidden{% endif %}>
+        Switch <span class="chevron" aria-hidden="true"></span>
+      </button>
+      <nav class="chat-nav" id="chat-nav" aria-label="Chat navigation"{% if not links %} hidden{% endif %}>
+        <h2 class="nav-title">Conversations</h2>
+        <ul class="chat-links" id="chat-links">
+          {% for link in links %}
+          <li><a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a></li>
+          {% endfor %}
+        </ul>
+      </nav>
+    </div>
+  </aside>
 
-<main id="feed" aria-live="polite">
-  <div class="empty" id="empty">Nothing here yet — messages appear as the conversation happens.</div>
-</main>
+  <main class="feed" id="feed" aria-live="polite">
+    <p class="empty" id="empty">Loading transcript…</p>
+  </main>
+</div>
 
-<button id="pill" type="button">↓ new messages</button>
-<div class="live" id="live"><span class="dot"></span><span id="live-label">updating live</span></div>
+<button class="action jump" id="pill" type="button" hidden>
+  <span aria-hidden="true">↓</span><span id="jump-label">Jump to latest</span>
+</button>
+<dialog class="link-dialog" id="copy-dialog" aria-labelledby="copy-title">
+  <form method="dialog">
+    <h2 id="copy-title">Copy transcript link</h2>
+    <input id="copy-url" type="text" readonly aria-label="Transcript link">
+    <button class="action" type="submit">Done</button>
+  </form>
+</dialog>
 
-<script>
+<script nonce="{{ nonce }}">
 (function () {
   "use strict";
-  var TOKEN = {{ token | tojson }};
+  var messagesUrl = new URL({{ messages_url | tojson }}, location.origin);
+  var admin = {{ admin | tojson }};
+  var chatName = document.getElementById("chat-name");
+  var chatNav = document.getElementById("chat-nav");
+  var chatPicker = document.getElementById("chat-picker");
+  var chatLinks = document.getElementById("chat-links");
+  var lastLinks = linksKey({{ links | tojson }});
   var feed = document.getElementById("feed");
   var empty = document.getElementById("empty");
   var pill = document.getElementById("pill");
+  var jumpLabel = document.getElementById("jump-label");
   var live = document.getElementById("live");
   var liveLabel = document.getElementById("live-label");
   var cursor = 0, first = true, fails = 0, group = null;
+  var lastDay = "", unread = false, sectionId = 0;
 
   // -- markdown-lite ---------------------------------------------------------
   function esc(s) {
@@ -362,11 +136,11 @@
   }
 
   // -- rendering -------------------------------------------------------------
-  function stamp(at) {
-    if (!at) return "";
-    var d = new Date(at.replace(" ", "T") + "Z");
-    if (isNaN(d)) return "";
-    return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  function timestamp(at) {
+    if (!at) return null;
+    var iso = at.replace(" ", "T");
+    var date = new Date(/[zZ]|[+-]\d\d:\d\d$/.test(iso) ? iso : iso + "Z");
+    return isNaN(date) ? null : date;
   }
   function el(tag, cls, html) {
     var node = document.createElement(tag);
@@ -502,11 +276,28 @@
 
   function renderText(entry) {
     group = null;
-    var turn = el("div", "turn " + (entry.role === "user" ? "user" : "assistant"));
+    var user = entry.role === "user";
+    var turn = el("article", "turn " + (user ? "user" : "assistant"));
+    var meta = el("div", "message-meta");
+    meta.appendChild(el("span", "message-role", user ? "User" : "Assistant"));
+    var date = timestamp(entry.at);
+    if (date) {
+      var day = date.toDateString();
+      if (day !== lastDay) {
+        var divider = el("div", "day");
+        divider.textContent = date.toLocaleDateString([], {
+          weekday: "short", month: "short", day: "numeric", year: "numeric"
+        });
+        feed.appendChild(divider);
+        lastDay = day;
+      }
+      var time = el("time", "time");
+      time.dateTime = date.toISOString();
+      time.textContent = date.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      meta.appendChild(time);
+    }
+    turn.appendChild(meta);
     turn.appendChild(el("div", "body", md(entry.text)));
-    var t = stamp(entry.at);
-    if (t) turn.appendChild(el("div", "time", esc(t)));
-    if (!first) turn.classList.add("enter");
     feed.appendChild(turn);
   }
 
@@ -520,11 +311,14 @@
   }
 
   /* One collapsible section per group: a chip that toggles a panel below it. */
-  function section(g, icon, cls) {
+  function section(g, cls) {
     var chip = el("button", "chip " + cls);
     chip.type = "button";
     chip.setAttribute("aria-expanded", "false");
     var panel = el("div", "panel " + cls);
+    panel.id = "disclosure-" + (++sectionId);
+    panel.inert = true;
+    chip.setAttribute("aria-controls", panel.id);
     var inner = el("div", "inner");
     var box = el("div", "disclosure");
     inner.appendChild(box);
@@ -532,24 +326,22 @@
     g.chips.appendChild(chip);
     g.node.appendChild(panel);
     chip.addEventListener("click", function () {
-      var open = panel.classList.toggle("open");
-      chip.setAttribute("aria-expanded", open ? "true" : "false");
+      openSection(chip, panel, !panel.classList.contains("open"));
     });
-    return { chip: chip, panel: panel, box: box, icon: icon, count: 0, names: [] };
+    return { chip: chip, panel: panel, box: box, count: 0, names: [] };
   }
 
   function renderThinking(g, entry) {
     if (!g.think) {
-      g.think = section(g, "💭", "think-sec");
+      g.think = section(g, "think-sec");
+      g.think.chip.textContent = "Thinking";
       if (expandThinking) openSection(g.think.chip, g.think.panel, true);
     }
-    g.think.count++;
     g.think.box.appendChild(el("div", "think", md(entry.text)));
-    g.think.chip.textContent = "💭 thinking";
   }
 
   function renderTool(g, entry) {
-    if (!g.tools) g.tools = section(g, "🔧", "tool-sec");
+    if (!g.tools) g.tools = section(g, "tool-sec");
     var t = g.tools;
     var call = el("div", "call");
     if (entry.kind === "tool_call") {
@@ -574,7 +366,7 @@
     }
     t.box.appendChild(call);
     var extra = t.count - 1;
-    t.chip.textContent = "🔧 " + (t.names[0] || "tool") + (extra > 0 ? " (+" + extra + " more)" : "");
+    t.chip.textContent = (t.names[0] || "Tool result") + (extra > 0 ? " (+" + extra + " more)" : "");
   }
 
   /* Always-expand thinking: a viewer preference, remembered per browser. New
@@ -587,6 +379,7 @@
 
   function openSection(chip, panel, open) {
     panel.classList.toggle("open", open);
+    panel.inert = !open;
     chip.setAttribute("aria-expanded", open ? "true" : "false");
   }
 
@@ -618,33 +411,60 @@
     return window.innerHeight + window.scrollY >= document.body.scrollHeight - 160;
   }
   function toBottom(smooth) {
-    window.scrollTo({ top: document.body.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    var reduced = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    window.scrollTo({ top: document.body.scrollHeight, behavior: smooth && !reduced ? "smooth" : "auto" });
   }
-  pill.addEventListener("click", function () { pill.classList.remove("show"); toBottom(true); });
-  window.addEventListener("scroll", function () {
-    if (nearBottom()) pill.classList.remove("show");
-  }, { passive: true });
+  function updateJump() {
+    var atEnd = nearBottom();
+    if (atEnd) unread = false;
+    pill.hidden = atEnd;
+    var label = unread ? "New messages" : "Jump to latest";
+    if (jumpLabel.textContent !== label) jumpLabel.textContent = label;
+  }
+  pill.addEventListener("click", function () { toBottom(true); });
+  window.addEventListener("scroll", updateJump, { passive: true });
+  window.addEventListener("resize", updateJump);
+  if ("ResizeObserver" in window) new ResizeObserver(updateJump).observe(feed);
 
   // -- share -----------------------------------------------------------------
   var share = document.getElementById("share");
+  var shareLabel = document.getElementById("share-label");
+  var shareStatus = document.getElementById("share-status");
+  var copyDialog = document.getElementById("copy-dialog");
+  var copyUrl = document.getElementById("copy-url");
   var shareTimer = null;
 
+  function copied() {
+    share.classList.add("copied");
+    shareLabel.textContent = "Copied";
+    shareStatus.textContent = "Link copied";
+    clearTimeout(shareTimer);
+    shareTimer = setTimeout(function () {
+      share.classList.remove("copied");
+      shareLabel.textContent = "Copy link";
+      shareStatus.textContent = "";
+    }, 1700);
+  }
   share.addEventListener("click", function () {
     var url = location.href;
-    function copied() {
-      share.classList.add("copied");
-      clearTimeout(shareTimer);
-      shareTimer = setTimeout(function () { share.classList.remove("copied"); }, 1500);
-    }
     function legacy() {
-      var box = el("textarea");
+      var box = el("textarea", "sr-only");
       box.value = url;
       box.setAttribute("readonly", "");
-      box.style.cssText = "position:fixed;top:0;opacity:0";
+      box.tabIndex = -1;
       document.body.appendChild(box);
       box.select();
-      try { if (document.execCommand("copy")) copied(); } catch (e) { /* no clipboard */ }
+      var ok = false;
+      try { ok = document.execCommand("copy"); } catch (e) { /* fall back to manual copy */ }
       box.remove();
+      if (ok) {
+        share.focus();
+        copied();
+      } else {
+        copyUrl.value = url;
+        copyDialog.showModal();
+        copyUrl.select();
+      }
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(url).then(copied, legacy);
@@ -652,20 +472,91 @@
       legacy();
     }
   });
+  copyDialog.addEventListener("close", function () { share.focus(); });
+
+  function showSelectedChat() {
+    if (!chatLinks.clientHeight) return;
+    var selected = chatLinks.querySelector('[aria-current="page"]');
+    if (!selected || selected.parentElement === chatLinks.firstElementChild) return;
+    var main = chatLinks.firstElementChild;
+    var list = chatLinks.getBoundingClientRect();
+    var item = selected.getBoundingClientRect();
+    var top = list.top + main.offsetHeight;
+    if (item.top < top) chatLinks.scrollTop -= top - item.top;
+    else if (item.bottom > list.bottom) chatLinks.scrollTop += item.bottom - list.bottom;
+  }
+
+  function setPicker(open) {
+    chatPicker.setAttribute("aria-expanded", String(open));
+    if (open) showSelectedChat();
+  }
+  function pickerOpen() { return chatPicker.getAttribute("aria-expanded") === "true"; }
+  chatPicker.addEventListener("click", function () { setPicker(!pickerOpen()); });
+  document.addEventListener("click", function (event) {
+    if (pickerOpen() && !chatPicker.contains(event.target) && !chatNav.contains(event.target)) {
+      setPicker(false);
+    }
+  });
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && pickerOpen() && chatPicker.getClientRects().length) {
+      setPicker(false);
+      chatPicker.focus();
+    }
+  });
+  showSelectedChat();
 
   // -- polling ---------------------------------------------------------------
+  function linksKey(links) {
+    return JSON.stringify(links.map(function (link) { return [link.label, link.url, link.current]; }));
+  }
+
+  function updateChat(data) {
+    if (data.agent_name !== chatName.textContent) {
+      chatName.textContent = data.agent_name;
+      document.title = data.agent_name + " · humux";
+    }
+    var links = linksKey(data.links);
+    if (links === lastLinks) return;
+    lastLinks = links;
+    chatLinks.replaceChildren(...data.links.map(function (link) {
+      var item = document.createElement("li");
+      var a = document.createElement("a");
+      a.href = link.url;
+      a.textContent = link.label;
+      if (link.current) a.setAttribute("aria-current", "page");
+      item.appendChild(a);
+      return item;
+    }));
+    chatNav.hidden = chatPicker.hidden = !data.links.length;
+    if (chatNav.hidden) setPicker(false);
+    else showSelectedChat();
+  }
+
   function setLive(ok) {
     live.classList.toggle("down", !ok);
-    liveLabel.textContent = ok ? "updating live" : "reconnecting…";
+    live.classList.remove("pending");
+    var label = ok ? "Live transcript" : "Reconnecting…";
+    if (liveLabel.textContent !== label) liveLabel.textContent = label;
   }
 
   async function poll() {
     try {
-      var resp = await fetch("/t/" + encodeURIComponent(TOKEN) + "/messages?after=" + cursor, {
-        headers: { "Accept": "application/json" }
-      });
+      messagesUrl.searchParams.set("after", cursor);
+      var headers = { "Accept": "application/json" };
+      if (admin) headers.Authorization = "Bearer " + (localStorage.getItem("admin_api_key") || "");
+      var resp = await fetch(messagesUrl, { headers: headers });
+      if (resp.status === 401 || resp.status === 404) {
+        live.hidden = true;
+        updateChat({ agent_name: "Chat", links: [] });
+        empty.textContent = resp.status === 401 ? "Sign in to Inspect to open this chat." : "Chat not found.";
+        feed.replaceChildren(empty);
+        unread = false;
+        updateJump();
+        return;
+      }
       if (!resp.ok) throw new Error(resp.status);
       var data = await resp.json();
+      updateChat(data);
       fails = 0;
       setLive(true);
       cursor = data.cursor;
@@ -674,7 +565,10 @@
         empty.remove();
         render(data.entries);
         if (stick) toBottom(!first);
-        else pill.classList.add("show");
+        else unread = true;
+        updateJump();
+      } else if (first) {
+        empty.textContent = "Nothing here yet. New messages will appear here.";
       }
       first = false;
     } catch (e) {

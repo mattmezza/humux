@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, cast
 
+import pytest
 from fastapi.testclient import TestClient
 
 from api.admin import AgentState, create_admin_app
@@ -338,14 +339,15 @@ def test_partial_agents_renders(tmp_path) -> None:
 
 def test_agent_rename_cascades(tmp_path) -> None:
     """Renaming a slug repoints the agent row, per-chat bindings, the per-agent
-    bot channel, private memory scope and jobs (#69)."""
+    bot channel and its shares, private memory scope and jobs (#69)."""
     import asyncio
 
     import aiosqlite
 
-    from core.history import ConversationHistory
+    from core.history import ConversationHistory, WebShare
     from core.job_store import JobStore
     from core.memory import MemoryStore
+    from core.subagents import SubagentRun
 
     client, agent = _client(tmp_path)
     history_db = str(tmp_path / "history.db")
@@ -357,10 +359,20 @@ def test_agent_rename_cascades(tmp_path) -> None:
         == 200
     )
 
-    async def seed() -> None:
+    async def seed() -> tuple[str, str]:
         h = ConversationHistory(db_path=history_db)
         await h.set_chat_agent("telegram", "u1", "coach", "")  # default-bot binding
         await h.add_turn("telegram:coach", "u1", "user", "hi")  # the bot's own channel
+        await h.start_subagent_chat(
+            SubagentRun(
+                run_id="sub_coach",
+                agent="coach",
+                task="exercise plan",
+                origin_channel="telegram:coach",
+                origin_user_id="u1",
+            )
+        )
+        await h.save_subagent_payload("sub_coach", {"system": "coach prompt"})
         m = MemoryStore(db_path=memory_db)
         await m._ensure_schema()
         async with aiosqlite.connect(memory_db) as db:
@@ -370,14 +382,32 @@ def test_agent_rename_cascades(tmp_path) -> None:
             )
             await db.commit()
         await agent.job_store.upsert_job("j1", task="t", channel="telegram:coach", agent="coach")
+        return (
+            await h.web_token("telegram:coach", "u1"),
+            await h.web_token("telegram:coach", "u1", include_subagents=True),
+        )
 
-    asyncio.run(seed())
+    main_token, tree_token = asyncio.run(seed())
+    main_url, tree_url = f"/t/{main_token}", f"/t/{tree_token}"
+    assert main_token != tree_token
 
     r = client.post("/agents/rename", json={"old": "coach", "new": "trainer"}, headers=AUTH)
     assert r.status_code == 200
     assert client.get("/agents/coach", headers=AUTH).status_code == 404
     assert client.get("/agents/trainer", headers=AUTH).status_code == 200
     assert agent.scheduler.reloads == 1  # live scheduler re-registered the renamed job
+
+    main_feed = client.get(f"{main_url}/messages").json()
+    tree_feed = client.get(f"{tree_url}/messages").json()
+    assert [entry["text"] for entry in main_feed["entries"]] == ["hi"]
+    assert [entry["text"] for entry in tree_feed["entries"]] == ["hi"]
+    assert main_feed["links"] == []
+    assert client.get(f"{main_url}/subagents/sub_coach/messages").status_code == 404
+    child_url = f"{tree_url}/subagents/sub_coach"
+    assert f'href="{child_url}"' in client.get(tree_url).text
+    assert client.get(child_url).status_code == 200
+    child_entries = client.get(f"{child_url}/messages").json()["entries"]
+    assert [entry["text"] for entry in child_entries] == ["exercise plan"]
 
     async def check() -> None:
         h = ConversationHistory(db_path=history_db)
@@ -390,8 +420,56 @@ def test_agent_rename_cascades(tmp_path) -> None:
             assert [row[0] for row in await cur.fetchall()] == ["trainer"]
         job = await agent.job_store.get_job("j1")
         assert job["agent"] == "trainer" and job["channel"] == "telegram:trainer"
+        origin = ("telegram:trainer", "u1", "")
+        assert await h.resolve_web_token(main_token) == WebShare(origin, False)
+        assert await h.resolve_web_token(tree_token) == WebShare(origin, True)
+        assert await h.web_token(*origin) == main_token
+        assert await h.web_token(*origin, include_subagents=True) == tree_token
+        assert await h.list_subagent_chats(("telegram:coach", "u1", "")) == []
+        [run] = await h.list_subagent_chats(origin)
+        assert run["run_id"] == "sub_coach"
+        assert (await h.subagent_transcript_rows("sub_coach"))[0]["payload"]["content"] == (
+            "exercise plan"
+        )
+        assert await h.get_subagent_payload(*origin, "sub_coach") == {"system": "coach prompt"}
+        await h.clear(*origin)
+        assert await h.list_subagent_chats(origin) == []
+        assert await h.subagent_transcript_rows("sub_coach") == []
 
     asyncio.run(check())
+
+
+@pytest.mark.parametrize("shared_slugs", [("coach",), ("trainer",), ("coach", "trainer")])
+def test_agent_rename_rejects_merging_shared_chats(tmp_path, shared_slugs) -> None:
+    import asyncio
+
+    from core.history import ConversationHistory
+    from core.job_store import JobStore
+
+    client, agent = _client(tmp_path)
+    agent.job_store = JobStore(db_path=str(tmp_path / "jobs.db"))
+    for slug in ("coach", "trainer"):
+        assert client.post("/agents", json={"name": slug}, headers=AUTH).status_code == 200
+
+    async def seed() -> dict[str, str]:
+        history = ConversationHistory(db_path=str(tmp_path / "history.db"))
+        for slug in ("coach", "trainer"):
+            await history.add_turn(f"telegram:{slug}", "u1", "user", slug, "c1")
+        return {
+            slug: await history.web_token(f"telegram:{slug}", "u1", "c1", include_subagents=True)
+            for slug in shared_slugs
+        }
+
+    shares = asyncio.run(seed())
+    assert client.post("/agents/delete", json={"name": "trainer"}, headers=AUTH).status_code == 200
+    response = client.post("/agents/rename", json={"old": "coach", "new": "trainer"}, headers=AUTH)
+    assert response.status_code == 409
+    assert "transcript share" in response.json()["detail"]
+    assert client.get("/agents/coach", headers=AUTH).status_code == 200
+    assert client.get("/agents/trainer", headers=AUTH).status_code == 404
+    for slug, token in shares.items():
+        entries = client.get(f"/t/{token}/messages").json()["entries"]
+        assert [entry["text"] for entry in entries] == [slug]
 
 
 def test_agent_create_rejects_bad_slug(tmp_path) -> None:

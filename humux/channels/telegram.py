@@ -55,7 +55,7 @@ _MENU_COMMANDS = [
     BotCommand("new", "Clear the conversation"),
     BotCommand("compact", "Summarize the conversation to free up context"),
     BotCommand("subagents", "List active subagent runs"),
-    BotCommand("weburl", "Open this chat as a live web page"),
+    BotCommand("weburl", "Share this chat live (add subagents to include runs)"),
     BotCommand("yolo_on", "Run actions without asking for approval"),
     BotCommand("yolo_off", "Restore approval prompts"),
     BotCommand("stop", "Stop the current turn"),
@@ -732,11 +732,7 @@ class TelegramChannel:
             await message.reply_text(text, parse_mode="HTML", reply_markup=keyboard)
 
     async def _on_weburl_command(self, update: Update, context) -> None:
-        """/weburl — reply with this chat's read-only live web transcript link.
-
-        The link carries an unguessable token minted once per conversation, so
-        calling it again returns the same URL rather than invalidating the old one.
-        """
+        """/weburl shares the main chat. /weburl subagents shares its run tree too."""
         user = update.effective_user
         message = update.message
         chat = update.effective_chat
@@ -749,9 +745,19 @@ class TelegramChannel:
         convo_user = self._convo_user_id(chat, user.id)
         if not await self._may_act(user.id, convo_user, chat_id):
             return
-        token = await self.agent.history.web_token(self.channel_name, convo_user, chat_id)
+        args = context.args or []
+        if args and args != ["subagents"]:
+            await message.reply_text("Use /weburl or /weburl subagents.")
+            return
+        include_subagents = args == ["subagents"]
+        token = await self.agent.history.web_token(
+            self.channel_name, convo_user, chat_id, include_subagents=include_subagents
+        )
         base = self.agent._base_url()
-        text = f"🔗 Live transcript of this chat:\n{base}/t/{token}"
+        scope = "this chat and its subagents" if include_subagents else "this chat"
+        text = f"🔗 Live transcript of {scope}:\n{base}/t/{token}"
+        if include_subagents:
+            text += "\n\nAnyone with this link can read delegated tasks and tool results."
         if "localhost" in base or "127.0.0.1" in base:
             text += (
                 "\n\n<i>Set HUMUX_BASE_URL to the agent's public URL — this link "

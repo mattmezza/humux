@@ -1,0 +1,37 @@
+<div class="card" x-data="{ filter: '' }">
+  {% if chats %}
+  <input type="search" class="input-sm mb-3" placeholder="Filter chats…" aria-label="Filter chats" x-model="filter">
+  <ul class="flex flex-col gap-1">
+    {% for chat in chats %}
+    {% set runs = subagents.get((chat.channel, chat.user_id, chat.chat_id), []) %}
+    {% set searchable = [chat.title|default(''), chat.channel, chat.chat_id, chat.user_id, chat.agent] + (runs|map(attribute='label')|list) %}
+    <li x-show="{{ searchable|join(' ')|tojson|forceescape }}.toLowerCase().includes(filter.toLowerCase())">
+      <a href="{{ chat.url }}" class="btn btn-ghost w-full flex flex-wrap justify-between gap-2 text-left no-underline">
+        <span class="flex flex-wrap items-center gap-2 min-w-0">
+          <span class="badge-ok">{{ chat.channel or 'Subagent' }}</span>
+          <span class="text-sm font-semibold break-all">{{ chat.title or chat.chat_id or '(default)' }}</span>
+          {% if chat.title and chat.chat_id %}<span class="text-muted text-xs break-all">{{ chat.chat_id }}</span>{% endif %}
+          {% if chat.user_id %}<span class="text-muted text-xs break-all">user {{ chat.user_id }}</span>{% endif %}
+          {% if chat.agent %}<span class="text-muted text-xs break-all">{{ chat.agent }}</span>{% endif %}
+        </span>
+        {% if chat.last_active_h %}<span class="text-muted text-xs">{{ chat.last_active_h }}</span>{% endif %}
+      </a>
+      {% if runs %}
+      <details class="ml-3 mb-2 text-muted text-xs" :open="filter.length > 0">
+        <summary class="cursor-pointer">{{ runs|length }} subagent{{ '' if runs|length == 1 else 's' }}</summary>
+        <ul class="flex flex-col gap-1 mt-1 ml-3">
+          {% for run in runs %}
+          <li>
+            <a href="{{ run.url }}" class="inline-block text-accent py-1 hover:underline break-all">{{ run.label }}</a>
+          </li>
+          {% endfor %}
+        </ul>
+      </details>
+      {% endif %}
+    </li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p class="text-muted text-sm">No chats yet.</p>
+  {% endif %}
+</div>
