@@ -305,9 +305,11 @@ class SubagentRun:
     progress: str = ""
     result: str = ""
     error: str = ""
-    # True once a background run's result has been folded into a synthesis turn,
-    # so it is not picked up again by a later batch (#15).
+    # Delivery state is independent of the worker's execution status.
     synthesized: bool = False
+    delivery_status: str = "pending"  # pending | delivering | delivered | failed | skipped
+    delivery_mode: str = ""  # own turn | steered, once the agent has received the results
+    last_progress_at: float = field(default_factory=time.monotonic)
     started_at: float = field(default_factory=time.time)
     finished_at: float = 0.0
     origin_channel: str = ""
@@ -340,7 +342,7 @@ class SubagentRegistry:
 
     def register(self, run: SubagentRun) -> None:
         self._runs[run.run_id] = run
-        self._trim()
+        self.trim_finished()
 
     @contextlib.asynccontextmanager
     async def slot(self, chat_key: str, limit: Callable[[], int]):
@@ -409,7 +411,7 @@ class SubagentRegistry:
         run.result = result
         run.error = error
         run.finished_at = time.time()
-        self._trim()
+        self.trim_finished()
         return True
 
     def list_group(self, group_id: str) -> list[SubagentRun]:
@@ -435,10 +437,19 @@ class SubagentRegistry:
         run.finished_at = time.time()
         return True
 
-    def _trim(self) -> None:
-        """Drop the oldest finished runs once we exceed the cap (running runs are
-        always kept)."""
-        finished = [rid for rid, r in self._runs.items() if r.status != "running"]
+    def trim_finished(self) -> None:
+        """Cap finished history while keeping runs that still owe a delivery."""
+        finished = [
+            rid
+            for rid, r in self._runs.items()
+            if r.status != "running"
+            and not (
+                r.background
+                and r.status != "cancelled"
+                and not r.synthesized
+                and r.delivery_status in ("pending", "delivering")
+            )
+        ]
         excess = len(finished) - _MAX_FINISHED
         for rid in finished[:excess] if excess > 0 else []:
             self._runs.pop(rid, None)

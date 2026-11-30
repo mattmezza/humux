@@ -79,6 +79,8 @@ class AgentResponse:
     # old way (control commands, scheduler); ``delivery_messages`` falls back to
     # the flat text/voice fields so every existing caller keeps working.
     messages: list[OutputMessage] = field(default_factory=list)
+    # A subagent wake can be handled by the chat's already-running turn.
+    steered: bool = False
 
     @property
     def delivery_messages(self) -> list[OutputMessage]:

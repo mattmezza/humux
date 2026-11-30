@@ -184,6 +184,8 @@ _EMPTY_RESPONSE_MESSAGE = (
 # A sync spawn's result lands in the very next reply, so a completion note only
 # earns its noise when the run kept the user waiting this long.
 _SUBAGENT_NOTE_MIN_SECONDS = 10.0
+_SUBAGENT_BATCH_STALL_SECONDS = 300.0
+_SUBAGENT_BATCH_RETRY_SECONDS = 1.0
 
 # Defensive ceiling on how much of ONE background run's result is folded back
 # into the conversation when its batch lands (#315). Nothing else caps a
@@ -1216,6 +1218,12 @@ def apply_feature_gates(
     return out
 
 
+class _SubagentDeliveryError(Exception):
+    def __init__(self, mode: str) -> None:
+        super().__init__("Subagent batch delivery failed")
+        self.mode = mode
+
+
 class AgentCore:
     def __init__(self, config: Config, secret_store: SecretStore | None = None):
         self.config = config
@@ -1277,6 +1285,8 @@ class AgentCore:
         self.scheduler = AgentScheduler(self, self.job_store)
         # Live registry of subagent runs (issue #15) — list/status/cancel.
         self.subagents = SubagentRegistry()
+        self._subagent_batch_timers: dict[tuple[str, str], asyncio.TimerHandle] = {}
+        self._subagent_delivery_tasks: set[asyncio.Task] = set()
         config_db = "data/config.db"
         self.permissions = PermissionEngine(db_path=config_db)
         self.prompt_capture: deque[dict[str, str]] = deque(maxlen=20)
@@ -1317,6 +1327,7 @@ class AgentCore:
         message_id: int | None = None,
         steerable: bool = False,
         steer_kind: str = "user",
+        steer_notice: str = "",
     ) -> AgentResponse:
         """Serialize concurrent turns of one chat, then run the turn.
 
@@ -1327,6 +1338,8 @@ class AgentCore:
         as an instruction from the owner — and, on the idle path, bars the woken
         turn from spawning further background subagents (see
         ``_NO_BACKGROUND_IN_WOKEN_TURN``).
+        ``steer_notice`` accompanies a subagent batch when the carrying turn
+        produces a reply. Otherwise its wake delivers the notice directly.
 
         ``steerable=True`` opts a system-channel caller into mid-turn steering
         (#266): the GitHub webhook passes it so an event landing on a thread
@@ -1377,6 +1390,7 @@ class AgentCore:
                 "message_id": message_id,
                 "kind": steer_kind,
                 "consumed": False,
+                "notice": steer_notice,
             }
             self._steer_map().setdefault(key, []).append(steer_entry)
 
@@ -1384,7 +1398,11 @@ class AgentCore:
             if steer_entry is not None:
                 self._discard_steer(key, steer_entry)
                 if steer_entry["consumed"]:
-                    return AgentResponse(text="")
+                    return AgentResponse(
+                        text="",
+                        steered=steer_kind == "subagent",
+                        system_notice=steer_entry["notice"] or None,
+                    )
             try:
                 return await self._process_impl(
                     message,
@@ -1399,6 +1417,8 @@ class AgentCore:
                     woken_by_subagent=steer_kind == "subagent",
                 )
             except PROVIDER_API_ERRORS as exc:
+                if steer_kind == "subagent":
+                    raise  # the batch delivery owns the retry and failure notice
                 # #317: a failed model call (bad model id, auth, provider outage)
                 # must reach the user — an uncaught SDK error would die in the
                 # channel layer and come back as silence. Subagent runs already
@@ -1601,6 +1621,8 @@ class AgentCore:
         # and to scheduler overrides too.
         if agent is not None and not agent.enabled:
             log.info("Agent %r is disabled (kill-switch) — dropping turn", agent.name)
+            if woken_by_subagent:
+                raise RuntimeError("The originating agent is disabled")
             return AgentResponse(text="")
 
         # YOLO toggle — /yolo-on grants this agent a free pass (ASK actions run
@@ -1803,37 +1825,37 @@ class AgentCore:
         cap_token = set_capture_context((channel, user_id, chat_id, ""))
         # Attribute this turn's token usage to the serving agent (#199 flw).
         agent_token = set_usage_agent(agent.name if agent else "")
+        subagent_steers: list[dict] = []
         try:
-            if self.history_mode == "session":
-                result = await self._process_session(
-                    system,
-                    preamble,
-                    message,
-                    channel,
-                    user_id,
-                    attachments,
-                    chat_id,
-                    tools,
-                    agent,
-                    message_id,
-                    woken_by_subagent,
-                )
-            else:
-                result = await self._process_injection(
-                    system,
-                    preamble,
-                    message,
-                    channel,
-                    user_id,
-                    attachments,
-                    chat_id,
-                    tools,
-                    agent,
-                    message_id,
-                    woken_by_subagent,
-                )
+            run_turn = (
+                self._process_session if self.history_mode == "session" else self._process_injection
+            )
+            result = await run_turn(
+                system,
+                preamble,
+                message,
+                channel,
+                user_id,
+                attachments,
+                chat_id,
+                tools,
+                agent,
+                message_id,
+                woken_by_subagent,
+                subagent_steers,
+            )
             if reaction:
                 await self._apply_decision_reaction(reaction, agent, channel, chat_id, message_id)
+            if result.text and subagent_steers:
+                # The reply can be about something else entirely. Attach a receipt
+                # without asking the model to decide whether to mention the results.
+                # On a silent or failed turn, each wake sends its own receipt.
+                messages = list(result.delivery_messages)
+                for entry in subagent_steers:
+                    if entry["notice"]:
+                        messages.append(OutputMessage(text=entry["notice"]))
+                        entry["notice"] = ""
+                result.messages = messages
             return result
         finally:
             reset_capture_context(cap_token)
@@ -2407,6 +2429,7 @@ class AgentCore:
         agent: Agent | None = None,
         message_id: int | None = None,
         woken_by_subagent: bool = False,
+        subagent_steers: list[dict] | None = None,
     ) -> AgentResponse:
         """Injection mode: replay windowed history as native alternating messages."""
         tools = tools if tools is not None else TOOLS
@@ -2457,6 +2480,7 @@ class AgentCore:
         rounds = 0
         abort = self._active_turns_map().get((channel, user_id, chat_id))
         stopped = False
+        subagent_steers = subagent_steers if subagent_steers is not None else []
         while response.tool_calls and rounds < self.config.agent.max_tool_rounds:
             rounds += 1
             if abort and abort.is_set():  # /stop or the Stop button fired (#146)
@@ -2510,7 +2534,10 @@ class AgentCore:
                 tools=cast(Any, tools),
             )
             if steer:
-                await self._commit_steer(channel, chat_id, steer)
+                subagent_steers.extend(e for e in steer if e.get("kind") == "subagent")
+                await self._commit_steer(
+                    channel, chat_id, [e for e in steer if e.get("kind") != "subagent"]
+                )
         if stopped:
             final_text = _STOPPED_MESSAGE
         else:
@@ -2541,7 +2568,10 @@ class AgentCore:
         # don't store an empty assistant turn: some providers reject empty content on
         # the next replay, and the coalescer folds the resulting adjacent user turns (#70).
         history_message = self._history_message_text(message, attachments)
+        if subagent_steers:
+            history_message = "\n\n".join([history_message, *(e["text"] for e in subagent_steers)])
         await self.history.add_turn(channel, user_id, "user", history_message, chat_id)
+        await self._commit_steer(channel, chat_id, subagent_steers)
         for msg in messages:
             if msg.text:
                 await self.history.add_turn(channel, user_id, "assistant", msg.text, chat_id)
@@ -2573,6 +2603,7 @@ class AgentCore:
         agent: Agent | None = None,
         message_id: int | None = None,
         woken_by_subagent: bool = False,
+        subagent_steers: list[dict] | None = None,
     ) -> AgentResponse:
         """Session mode: sticky session per (channel, user_id, chat_id).
 
@@ -2586,9 +2617,11 @@ class AgentCore:
         # Load existing session (from memory cache or DB)
         session = await self.history.get_session(channel, user_id, chat_id)
 
-        # Append the new user message (with the live date/time preamble)
+        # A wake is retried on failure. Defer its first write until the model
+        # accepts the results so a failed initial call doesn't duplicate them.
         user_msg = await self._build_user_message(message, attachments, preamble, llm, model)
-        await self.history.append_session_message(channel, user_id, user_msg, chat_id)
+        if not woken_by_subagent:
+            await self.history.append_session_message(channel, user_id, user_msg, chat_id)
 
         log.info(
             "Processing message (session) from %s/%s/%s: %s",
@@ -2603,12 +2636,13 @@ class AgentCore:
             model=model,
             max_tokens=max_tokens,
             system=system,
-            messages=session,
+            messages=[*session, user_msg] if woken_by_subagent else session,
             tools=cast(Any, tools),
         )
+        if woken_by_subagent:
+            await self.history.append_session_message(channel, user_id, user_msg, chat_id)
 
         # Agentic loop — keep going while the LLM wants to call tools
-        new_messages: list[dict] = []
         request_state = self._new_request_state(
             agent,
             origin={
@@ -2668,9 +2702,6 @@ class AgentCore:
             assistant_msg = llm.assistant_message(response)
             tool_result_msgs = llm.tool_result_messages(tool_results)
 
-            new_messages.append(assistant_msg)
-            new_messages.extend(tool_result_msgs)
-
             # The in-memory session list is mutated by append_session_messages
             # so the next generate() call sees the updated messages.
             await self.history.append_session_messages(
@@ -2684,20 +2715,19 @@ class AgentCore:
             # call the steer stays unconsumed and runs as its own turn (no double
             # action — no tool runs between injecting the steer and this generate).
             steer = self._drain_steer(channel, user_id, chat_id)
-            if steer:
-                steer_msg = self._steer_message(steer)
-                new_messages.append(steer_msg)
-                await self.history.append_session_messages(channel, user_id, [steer_msg], chat_id)
-
+            steer_msg = self._steer_message(steer) if steer else None
             response = await llm.generate(
                 model=model,
                 max_tokens=max_tokens,
                 system=system,
-                messages=session,
+                messages=[*session, steer_msg] if steer_msg else session,
                 tools=cast(Any, tools),
             )
-            if steer:
+            if steer_msg:
+                await self.history.append_session_message(channel, user_id, steer_msg, chat_id)
                 await self._commit_steer(channel, chat_id, steer)
+                if subagent_steers is not None:
+                    subagent_steers.extend(e for e in steer if e.get("kind") == "subagent")
 
         if stopped:
             final_text = _STOPPED_MESSAGE
@@ -4151,6 +4181,9 @@ class AgentCore:
         run.continuations += 1
         run.finished_at = 0
         run.synthesized = False
+        run.delivery_status = "pending"
+        run.delivery_mode = ""
+        run.last_progress_at = time.monotonic()
         run.steps = run.tokens_used = 0
         run.stopped_reason = ""
         run.max_steps = resolve_cap(params.get("max_steps"), cfg.max_steps)
@@ -4479,14 +4512,7 @@ class AgentCore:
         batch — one event, two bubbles — so it is skipped and the reply speaks for
         it. The check mirrors _maybe_deliver_subagent_batch's barrier (background
         runs only), so note-or-reply is exhaustive and exclusive."""
-        still_running = any(
-            r.background
-            and r.status == "running"
-            and r.origin_channel == run.origin_channel
-            and r.origin_chat_id == run.origin_chat_id
-            for r in self.subagents.list_runs()
-        )
-        if still_running:
+        if self._subagent_batch_deadline(run.origin_channel, run.origin_chat_id):
             await self._notify_run_finished(run)
 
     async def _notify_run_finished(self, run: SubagentRun) -> None:
@@ -4968,6 +4994,8 @@ class AgentCore:
         steps = 0
         tokens = self._usage_total(response.usage)
         run.tokens_used = tokens
+        if tokens:
+            run.last_progress_at = time.monotonic()
         # The turn's shared pool is charged as spend happens, one round at a
         # time — no reservations, so a spawn always starts and stops gracefully
         # between rounds once the pool drains (bounded overshoot: ≤1 round per
@@ -4993,6 +5021,7 @@ class AgentCore:
                 break
             steps += 1
             run.steps = steps
+            run.last_progress_at = time.monotonic()
             run.progress = f"step {steps}: {', '.join(c.name for c in response.tool_calls)}"[:120]
             # A truncated round (issue #77) has half-built call args; skip
             # execution and feed back the notice. steps caps the retries here.
@@ -5023,6 +5052,8 @@ class AgentCore:
             spent = self._usage_total(response.usage)
             tokens += spent
             run.tokens_used = tokens
+            if spent:
+                run.last_progress_at = time.monotonic()
             if pool is not None:
                 pool.charge(spent)
 
@@ -5052,6 +5083,8 @@ class AgentCore:
             spent = self._usage_total(wrap.usage)
             tokens += spent
             run.tokens_used = tokens
+            if spent:
+                run.last_progress_at = time.monotonic()
             if pool is not None:
                 pool.charge(spent)
             text = wrap.text or text
@@ -5093,12 +5126,8 @@ class AgentCore:
             text = await self._run_subagent_loop(run.task, child_agent, child_state, run)
         except asyncio.CancelledError:
             # User-initiated stop (registry.cancel already flipped the status, so
-            # finish() is a no-op here). Mark it synthesised so a sibling's batch
-            # doesn't report on a run the user deliberately cancelled.
+            # finish() is a no-op here). Cancelled runs are excluded from batches.
             self.subagents.finish(run.run_id, "cancelled")
-            # No completion note here: a user-initiated cancel already shows its
-            # own notice (the /subagents button message becomes "Cancelled.").
-            run.synthesized = True
             # This may have been the last running sibling: a done/error run that
             # deferred earlier would otherwise be orphaned (its reply lost), since
             # cancellation is the one terminal path that never re-checks the
@@ -5118,82 +5147,155 @@ class AgentCore:
             await self._notify_background_progress(run)
             await self._maybe_deliver_subagent_batch(run)
 
+    def _subagent_batch_deadline(self, channel: str, chat_id: str) -> float:
+        """When the last still-active sibling will stop holding the barrier."""
+        now = time.monotonic()
+        return max(
+            (
+                r.last_progress_at + _SUBAGENT_BATCH_STALL_SECONDS
+                for r in self.subagents.running_for(channel, chat_id)
+                if r.background and now - r.last_progress_at < _SUBAGENT_BATCH_STALL_SECONDS
+            ),
+            default=0.0,
+        )
+
+    def _start_subagent_batch_check(self, run: SubagentRun) -> None:
+        task = asyncio.create_task(self._maybe_deliver_subagent_batch(run))
+        self._subagent_delivery_tasks.add(task)
+        task.add_done_callback(self._subagent_delivery_tasks.discard)
+
     async def _maybe_deliver_subagent_batch(self, run: SubagentRun) -> None:
-        """Once every background run for this chat is done, hand the whole batch
-        back to the agent so it answers for them itself. The barrier collapses a
-        fan-out of parallel spawns into a single wake-up (#15/#315)."""
-        channel, user_id, chat_id = run.origin_channel, run.origin_user_id, run.origin_chat_id
-        if not chat_id or channel == "system":
-            return  # scheduler / system-origin runs have no user chat to answer
-        # Barrier — race-free because there is no await between this check and
-        # marking the batch below: while another background run for the chat is
-        # still running, defer; the last finisher delivers. (Sync runs are ignored:
-        # they return inline and never reach this path.)
-        runs = self.subagents.list_runs()
-        if any(
-            r.background
-            and r.status == "running"
-            and r.origin_channel == channel
-            and r.origin_chat_id == chat_id
-            for r in runs
-        ):
-            return
+        """Batch the finished runs once their siblings finish or stop progressing."""
+        channel, chat_id = run.origin_channel, run.origin_chat_id
+        key = (channel, chat_id)
+        if timer := self._subagent_batch_timers.pop(key, None):
+            timer.cancel()
         batch = [
             r
-            for r in runs
+            for r in self.subagents.list_runs()
             if r.background
             and not r.synthesized
+            and r.delivery_status == "pending"
             and r.origin_channel == channel
             and r.origin_chat_id == chat_id
             and r.status in ("done", "partial", "error")
         ]
         if not batch:
             return
+        if not channel or not chat_id or channel == "system":
+            for r in batch:
+                r.delivery_status = "skipped"
+            self.subagents.trim_finished()
+            log.info(
+                "Subagent batch delivery runs=%s channel=%r chat=%r "
+                "status=skipped reason=no_originating_chat mode=none messages_sent=0",
+                [r.run_id for r in batch],
+                channel,
+                chat_id,
+            )
+            return
+        if deadline := self._subagent_batch_deadline(channel, chat_id):
+            # A timer is necessary even if the remaining sibling never finishes.
+            self._subagent_batch_timers[key] = asyncio.get_running_loop().call_later(
+                max(0.0, deadline - time.monotonic()), self._start_subagent_batch_check, run
+            )
+            return
+
+        # Claim before awaiting. A continuation can reuse the run object, so
+        # only publish this delivery outcome to the generation we claimed.
+        generations = [r.continuations for r in batch]
         for r in batch:
-            r.synthesized = True
-        await self._wake_on_subagent_batch(channel, user_id, chat_id, batch)
+            r.delivery_status = "delivering"
+        mode, status = "", "pending"
+        try:
+            mode = await self._wake_on_subagent_batch(channel, run.origin_user_id, chat_id, batch)
+            status = "delivered"
+        except _SubagentDeliveryError as exc:
+            mode, status = exc.mode, "failed"
+        finally:
+            for r, generation in zip(batch, generations, strict=True):
+                if r.continuations == generation:
+                    r.synthesized = status == "delivered"
+                    r.delivery_status = status
+                    r.delivery_mode = mode
+            self.subagents.trim_finished()
 
     async def _wake_on_subagent_batch(
         self, channel: str, user_id: str, chat_id: str, batch: list[SubagentRun]
-    ) -> None:
-        """Hand a finished background batch back to the agent that delegated it (#315).
-
-        Routed through ``process(steerable=True, steer_kind="subagent")``, so it
-        takes whichever branch fits: a turn already running for this conversation
-        gets the batch injected between tool rounds, an idle one runs it as its own
-        turn. Either way the AGENT decides what the owner is told — its reply is the
-        assistant turn, written to history by the normal turn path — instead of a
-        cheap summariser speaking in its voice into a chat the agent never saw.
-
-        Nothing to send when the batch was consumed as a steer: the running turn
-        answers for it, and ``process`` returns an empty response.
-        """
-        try:
-            response = await self.process(
-                self._subagent_batch_message(batch),
-                channel,
-                user_id,
-                chat_id=chat_id,
-                steerable=True,
-                steer_kind="subagent",
-            )
-        except Exception:
-            log.exception("Subagent batch wake-up failed (chat=%s)", chat_id)
-            return
-        ch = self.channels.get(channel)
-        if not ch:
-            return
-        # Each [[split]] bubble in order (#202) — response.text alone would collapse
-        # them into one. ponytail: text only; voice on an unprompted background
-        # landing would be a worse answer than text, and images from a woken turn
-        # (rare) would need channel-specific sends this helper deliberately avoids.
-        for msg in response.delivery_messages:
-            if not msg.text:
-                continue
+    ) -> str:
+        """Wake the parent and retry a failed turn or unsent reply bubbles once."""
+        message = self._subagent_batch_message(batch)
+        labels = ", ".join(r.label or r.agent or r.run_id for r in batch)
+        notice = f"Delegated work finished ({labels}). Results are in this chat’s context."
+        mode = ""
+        outgoing: deque[str] = deque()
+        sent = 0
+        delivered = False
+        notice_in_parent_reply = False
+        failures: list[str] = []
+        for attempt in range(2):
             try:
-                await ch.send(chat_id, msg.text)
-            except Exception:
-                log.exception("Failed to deliver a subagent batch reply (chat=%s)", chat_id)
+                if not mode:
+                    response = await self.process(
+                        message,
+                        channel,
+                        user_id,
+                        chat_id=chat_id,
+                        steerable=True,
+                        steer_kind="subagent",
+                        steer_notice=notice,
+                    )
+                    mode = "steered" if response.steered else "own turn"
+                    outgoing.extend(m.text for m in response.delivery_messages if m.text)
+                    if response.steered:
+                        notice_in_parent_reply = not response.system_notice
+                        if response.system_notice:
+                            outgoing.append(response.system_notice)
+                    elif not outgoing:
+                        outgoing.append(notice)
+
+                ch = self.channels.get(channel)
+                if ch is None:
+                    raise RuntimeError("Originating channel is unavailable")
+                while outgoing:
+                    await ch.send(chat_id, outgoing[0])
+                    outgoing.popleft()
+                    sent += 1
+            except Exception as exc:
+                failures.append(f"{type(exc).__name__}: {exc}")
+                if attempt == 0:
+                    await asyncio.sleep(_SUBAGENT_BATCH_RETRY_SECONDS)
+            else:
+                delivered = True
+                break
+        else:
+            ch = self.channels.get(channel)
+            if ch is not None:
+                try:
+                    await ch.send(
+                        chat_id,
+                        f"Delegated work finished ({labels}), but delivery failed. "
+                        "Check /subagents for the run results.",
+                    )
+                    sent += 1
+                except Exception as exc:
+                    failures.append(f"Failure notice: {type(exc).__name__}: {exc}")
+        log.log(
+            logging.INFO if delivered else logging.WARNING,
+            "Subagent batch delivery runs=%s channel=%r chat=%r "
+            "status=%s mode=%s messages_sent=%d notice_in_parent_reply=%s errors=%r",
+            [r.run_id for r in batch],
+            channel,
+            chat_id,
+            "delivered" if delivered else "failed",
+            mode or "none",
+            sent,
+            notice_in_parent_reply,
+            failures,
+        )
+        if not delivered:
+            raise _SubagentDeliveryError(mode)
+        return mode
 
     def _subagent_batch_message(self, batch: list[SubagentRun]) -> str:
         """Frame a finished background batch as one message for the agent (#315).
