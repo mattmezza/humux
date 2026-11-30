@@ -94,6 +94,19 @@ def test_registry_trims_finished_runs() -> None:
     assert len(reg.list_runs()) == 50
 
 
+def test_registry_keeps_finished_runs_while_delivery_is_pending() -> None:
+    reg = SubagentRegistry()
+    pending = SubagentRun(run_id="pending", agent="", task="t", background=True, status="done")
+    reg.register(pending)
+    for i in range(50):
+        reg.register(_run(str(i), "done"))
+    assert reg.get(pending.run_id) is pending
+
+    pending.delivery_status = "failed"
+    reg.trim_finished()
+    assert reg.get(pending.run_id) is None
+
+
 def test_short_summary_first_nonempty_line_capped() -> None:
     assert short_summary("\n\nhello world\nmore") == "hello world"
     assert short_summary("x" * 400).endswith("…")
@@ -376,6 +389,175 @@ async def test_landing_batch_steers_a_running_turn(agent) -> None:
     assert "A follow-up arrived" not in flat
     # Consumed by the running turn → the wake sends nothing of its own.
     assert _sent(channel) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history_mode", ["injection", "session"])
+async def test_batch_retries_a_provider_failure_once(agent, monkeypatch, history_mode) -> None:
+    from openai import APIConnectionError
+
+    monkeypatch.setattr("core.agent._SUBAGENT_BATCH_RETRY_SECONDS", 0)
+    agent.history_mode = history_mode
+    channel = agent.channels["telegram"] = AsyncMock()
+    agent.llm = _ScriptedLLM([])
+    agent.llm.generate = AsyncMock(
+        side_effect=[APIConnectionError(request=None), LLMResponse(text="Recovered", tool_calls=[])]
+    )
+    run = _finished_run()
+    agent.subagents.register(run)
+
+    await agent._maybe_deliver_subagent_batch(run)
+
+    assert agent.llm.generate.await_count == 2
+    assert _sent(channel) == ["Recovered"]
+    assert run.synthesized and run.delivery_status == "delivered"
+    assert run.delivery_mode == "own turn"
+    rows = await agent.history.transcript_rows("telegram", "u1", "555")
+    assert sum("<subagent_results>" in str(row["payload"]) for row in rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_failed_wake_notifies_chat_and_records_terminal_failure(agent, monkeypatch, caplog):
+    monkeypatch.setattr("core.agent._SUBAGENT_BATCH_RETRY_SECONDS", 0)
+    channel = agent.channels["telegram"] = AsyncMock()
+    process = AsyncMock(side_effect=RuntimeError("history unavailable"))
+    monkeypatch.setattr(agent, "process", process)
+    run = _finished_run()
+    agent.subagents.register(run)
+
+    await agent._maybe_deliver_subagent_batch(run)
+    await agent._maybe_deliver_subagent_batch(run)
+
+    assert process.await_count == 2
+    assert run.delivery_status == "failed" and not run.synthesized
+    assert len(_sent(channel)) == 1 and "delivery failed" in _sent(channel)[0]
+    records = [m for m in caplog.messages if m.startswith("Subagent batch delivery")]
+    assert len(records) == 1
+    assert "runs=['s1'] channel='telegram' chat='555'" in records[0]
+    assert "status=failed mode=none messages_sent=1" in records[0]
+
+
+@pytest.mark.asyncio
+async def test_batch_retries_only_unsent_bubbles_and_claims_before_sending(agent, monkeypatch):
+    monkeypatch.setattr("core.agent._SUBAGENT_BATCH_RETRY_SECONDS", 0)
+    run = _finished_run()
+    agent.subagents.register(run)
+    agent.llm = _ScriptedLLM([LLMResponse(text="first[[split]]second", tool_calls=[])])
+    channel = agent.channels["telegram"] = AsyncMock()
+    first_send = asyncio.Event()
+    release = asyncio.Event()
+
+    async def send(chat_id, text):
+        if text == "first":
+            first_send.set()
+            await release.wait()
+        elif channel.send.await_count == 2:
+            raise RuntimeError("send timed out")
+
+    channel.send.side_effect = send
+    delivery = asyncio.create_task(agent._maybe_deliver_subagent_batch(run))
+    await asyncio.wait_for(first_send.wait(), 2)
+    assert run.delivery_status == "delivering" and not run.synthesized
+    await agent._maybe_deliver_subagent_batch(run)
+    release.set()
+    await asyncio.wait_for(delivery, 2)
+
+    assert _sent(channel) == ["first", "second", "second"]
+    assert run.synthesized and run.delivery_status == "delivered"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("channel,chat_id", [("system", "job"), ("telegram", "")])
+async def test_batch_records_missing_origin(agent, caplog, channel, chat_id):
+    caplog.set_level("INFO", logger="core.agent")
+    run = _finished_run(origin_channel=channel, origin_chat_id=chat_id)
+    agent.subagents.register(run)
+
+    await agent._maybe_deliver_subagent_batch(run)
+
+    assert run.delivery_status == "skipped" and not run.synthesized
+    assert "status=skipped reason=no_originating_chat" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_batch_records_unavailable_channel_after_turn(agent, monkeypatch, caplog):
+    monkeypatch.setattr("core.agent._SUBAGENT_BATCH_RETRY_SECONDS", 0)
+    agent.llm = _ScriptedLLM([LLMResponse(text="generated reply", tool_calls=[])])
+    run = _finished_run()
+    agent.subagents.register(run)
+
+    await agent._maybe_deliver_subagent_batch(run)
+
+    assert run.delivery_status == "failed" and not run.synthesized
+    assert run.delivery_mode == "own turn"
+    assert "messages_sent=0" in caplog.text and "Originating channel is unavailable" in caplog.text
+    assert len(await agent.history.transcript_rows("telegram", "u1", "555")) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history_mode", ["injection", "session"])
+@pytest.mark.parametrize("reply", ["Unrelated reply", ""])
+async def test_steered_batch_is_visible_even_if_model_ignores_it(agent, history_mode, reply):
+    agent.history_mode = history_mode
+    agent.llm = _LoopingLLM(rounds=1, final=reply)
+    channel = agent.channels["telegram"] = AsyncMock()
+    tool_started = asyncio.Event()
+    tool_release = asyncio.Event()
+
+    async def fake_tool(*args):
+        tool_started.set()
+        await tool_release.wait()
+        return {"ok": True}
+
+    agent._execute_tool = fake_tool
+    key = ("telegram", "u1", "555")
+    turn = asyncio.create_task(agent.process("look into pricing", *key[:2], chat_id=key[2]))
+    await asyncio.wait_for(tool_started.wait(), 2)
+    run = _finished_run()
+    agent.subagents.register(run)
+    wake = asyncio.create_task(agent._maybe_deliver_subagent_batch(run))
+    await asyncio.sleep(0)  # enqueue the steer before the tool returns
+    tool_release.set()
+    response = await asyncio.wait_for(turn, 2)
+    await asyncio.wait_for(wake, 2)
+
+    rows = await agent.history.transcript_rows(*key)
+    assert sum(run.result in str(row["payload"]) for row in rows) == 1
+    assert agent.llm.calls == 2
+    assert run.synthesized and run.delivery_mode == "steered"
+    receipt = "Delegated work finished (pricing). Results are in this chat’s context."
+    if reply:
+        assert response.text == reply
+        assert [m.text for m in response.delivery_messages] == [reply, receipt]
+        assert _sent(channel) == []
+    else:
+        assert not response.text and _sent(channel) == [receipt]
+
+
+@pytest.mark.asyncio
+async def test_batch_timer_releases_finished_results_without_a_sibling_finisher(agent, monkeypatch):
+    monkeypatch.setattr("core.agent._SUBAGENT_BATCH_STALL_SECONDS", 0.25)
+    channel = agent.channels["telegram"] = AsyncMock()
+    agent.llm = _ScriptedLLM([LLMResponse(text="first reply", tool_calls=[])])
+    finished = _finished_run()
+    sibling = _finished_run(run_id="s2", status="running")
+    agent.subagents.register(finished)
+    agent.subagents.register(sibling)
+
+    await agent._maybe_deliver_subagent_batch(finished)
+    assert not finished.synthesized and _sent(channel) == []
+    async with asyncio.timeout(2):
+        while not finished.synthesized:
+            await asyncio.sleep(0.01)
+
+    assert sibling.status == "running"
+    assert _sent(channel) == ["first reply"]
+    agent.subagents.finish(sibling.run_id, "done", result="late findings")
+    await agent._maybe_deliver_subagent_batch(sibling)
+    assert sibling.synthesized
+    rows = await agent.history.transcript_rows("telegram", "u1", "555")
+    assert sum(finished.result in str(row["payload"]) for row in rows) == 1
+    assert sum("late findings" in str(row["payload"]) for row in rows) == 1
 
 
 @pytest.mark.asyncio

@@ -37,6 +37,16 @@
     {% if r.children %}<span title="child runs">{{ r.children|length }} child{{ '' if r.children|length == 1 else 'ren' }}</span>{% endif %}
     {% if r.stopped_reason and r.status != 'running' %}<span title="why it stopped">stopped: {{ r.stopped_reason }}</span>{% endif %}
   </div>
+  {% if r.background and r.status in ('done', 'partial', 'error') %}
+  <div class="text-muted text-[0.65rem] mt-1">
+    {% if r.delivery_status == 'delivered' %}Results reached agent{% if r.delivery_mode %} ({{ r.delivery_mode }}){% endif %}
+    {% elif r.delivery_status == 'failed' and r.delivery_mode %}Results reached agent ({{ r.delivery_mode }}), reply delivery failed
+    {% elif r.delivery_status == 'failed' %}Result delivery failed
+    {% elif r.delivery_status == 'skipped' %}No originating chat
+    {% elif r.delivery_status == 'delivering' %}Delivering results
+    {% else %}Results awaiting delivery{% endif %}
+  </div>
+  {% endif %}
   {% if r.status == 'partial' %}
   <button class="btn btn-sm mt-2 w-full"
           hx-post="/subagents/continue{{ qs }}" hx-target="#subagent-runs" hx-swap="outerHTML"
