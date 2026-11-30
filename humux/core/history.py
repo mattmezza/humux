@@ -146,6 +146,10 @@ class WebShare:
     include_subagents: bool
 
 
+class WebShareRenameConflict(ValueError):
+    """Renaming the bot channel would merge conversations covered by a share."""
+
+
 class ConversationHistory:
     """Stores and retrieves conversation turns per user+channel+chat."""
 
@@ -598,11 +602,43 @@ class ConversationHistory:
 
         Two kinds of reference move: the ``chat_agent.agent`` binding value,
         and the ``telegram:<slug>`` channel that a per-agent bot's turns,
-        session, subagent history, and binding rows are stored under (#29).
+        session, subagent history, bindings, and transcript shares use (#29).
         """
         await self._ensure_schema()
         old_ch, new_ch = f"telegram:{old}", f"telegram:{new}"
         async with aiosqlite.connect(self.db_path) as db:
+            # A deleted bot can leave history at the destination slug. Reject
+            # a merge that would give an existing share access to both histories.
+            await db.execute("BEGIN IMMEDIATE")
+            async with db.execute(
+                """
+                WITH origins AS (
+                    SELECT channel, user_id, chat_id, 0 AS shared FROM conversation_turns
+                    WHERE channel IN (:old, :new)
+                    UNION ALL
+                    SELECT channel, user_id, chat_id, 0 FROM session_messages
+                    WHERE channel IN (:old, :new)
+                    UNION ALL
+                    SELECT channel, user_id, chat_id, 0 FROM subagent_chats
+                    WHERE channel IN (:old, :new)
+                    UNION ALL
+                    SELECT channel, user_id, chat_id, 1 FROM web_tokens
+                    WHERE channel IN (:old, :new)
+                    UNION ALL
+                    SELECT channel, user_id, chat_id, 1 FROM web_subagent_tokens
+                    WHERE channel IN (:old, :new)
+                )
+                SELECT 1 FROM origins GROUP BY user_id, chat_id
+                HAVING MIN(channel) <> MAX(channel) AND MAX(shared) = 1
+                LIMIT 1
+                """,
+                {"old": old_ch, "new": new_ch},
+            ) as cursor:
+                if await cursor.fetchone():
+                    raise WebShareRenameConflict(
+                        "The requested slug has an overlapping conversation with a transcript "
+                        "share. Choose a different slug."
+                    )
             await db.execute("UPDATE chat_agent SET agent = ? WHERE agent = ?", (new, old))
             tables = (
                 "conversation_turns",
@@ -610,6 +646,8 @@ class ConversationHistory:
                 "session_system",
                 "chat_agent",
                 "subagent_chats",
+                "web_tokens",
+                "web_subagent_tokens",
             )
             for table in tables:
                 await db.execute(

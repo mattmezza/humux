@@ -4577,9 +4577,14 @@ def create_admin_app(
         # whole rename is safe to retry (the ref updates are idempotent no-ops once
         # moved). A missed ref only ever falls back to the default identity, never
         # corrupts data.
-        history = await _history_from_config(config_store)
-        await history.rename_agent(old, new)
+        from core.history import WebShareRenameConflict
         from core.memory import MemoryStore
+
+        history = await _history_from_config(config_store)
+        try:
+            await history.rename_agent(old, new)
+        except WebShareRenameConflict as exc:
+            raise HTTPException(409, str(exc)) from exc
 
         memory_db = await config_store.get("memory.db_path") or "data/memory.db"
         await MemoryStore(db_path=memory_db).rename_scope(old, new)
