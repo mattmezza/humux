@@ -15,9 +15,13 @@ import json
 import logging
 import secrets
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import aiosqlite
+from pydantic_core import to_json
+
+if TYPE_CHECKING:
+    from core.subagents import SubagentRun
 
 log = logging.getLogger(__name__)
 
@@ -68,6 +72,25 @@ CREATE TABLE IF NOT EXISTS web_tokens (
     created_at DATETIME DEFAULT (datetime('now')),
     UNIQUE (channel, user_id, chat_id)
 );
+CREATE TABLE IF NOT EXISTS subagent_chats (
+    run_id TEXT PRIMARY KEY,
+    channel TEXT NOT NULL,
+    user_id TEXT NOT NULL,
+    chat_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    task TEXT NOT NULL,
+    started_at TEXT NOT NULL DEFAULT (datetime('now')),
+    payload TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_subagent_chats_origin
+    ON subagent_chats(channel, user_id, chat_id, started_at);
+CREATE TABLE IF NOT EXISTS subagent_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    run_id TEXT NOT NULL REFERENCES subagent_chats(run_id) ON DELETE CASCADE,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS idx_subagent_messages_run ON subagent_messages(run_id, id);
 """
 
 # Migrations applied after initial schema creation.
@@ -100,6 +123,13 @@ def _loads(raw: str) -> Any:
         return json.loads(raw)
     except TypeError, ValueError:
         return raw
+
+
+def _session_transcript_rows(rows: list) -> list[dict[str, Any]]:
+    return [
+        {"id": rid, "source": "session", "role": "", "payload": _loads(payload), "created_at": at}
+        for rid, payload, at in rows
+    ]
 
 
 class ConversationHistory:
@@ -196,9 +226,10 @@ class ConversationHistory:
             await db.commit()
 
     async def clear(self, channel: str, user_id: str, chat_id: str = "") -> None:
-        """Clear conversation history for a user+channel+chat triple (both modes)."""
+        """Clear the chat's injection, session and subagent history."""
         await self._ensure_schema()
         async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("PRAGMA foreign_keys = ON")
             await db.execute(
                 "DELETE FROM conversation_turns WHERE channel = ? AND user_id = ? AND chat_id = ?",
                 (channel, user_id, chat_id),
@@ -209,6 +240,10 @@ class ConversationHistory:
             )
             await db.execute(
                 "DELETE FROM session_system WHERE channel = ? AND user_id = ? AND chat_id = ?",
+                (channel, user_id, chat_id),
+            )
+            await db.execute(
+                "DELETE FROM subagent_chats WHERE channel = ? AND user_id = ? AND chat_id = ?",
                 (channel, user_id, chat_id),
             )
             await db.commit()
@@ -406,15 +441,20 @@ class ConversationHistory:
         return True
 
     async def clear_session(self, channel: str, user_id: str, chat_id: str = "") -> None:
-        """Clear just the sticky session for a (channel, user_id, chat_id) triple."""
+        """Clear the chat's sticky session and subagent history."""
         await self._ensure_schema()
         async with aiosqlite.connect(self.db_path) as db:
+            await db.execute("PRAGMA foreign_keys = ON")
             await db.execute(
                 "DELETE FROM session_messages WHERE channel = ? AND user_id = ? AND chat_id = ?",
                 (channel, user_id, chat_id),
             )
             await db.execute(
                 "DELETE FROM session_system WHERE channel = ? AND user_id = ? AND chat_id = ?",
+                (channel, user_id, chat_id),
+            )
+            await db.execute(
+                "DELETE FROM subagent_chats WHERE channel = ? AND user_id = ? AND chat_id = ?",
                 (channel, user_id, chat_id),
             )
             await db.commit()
@@ -603,6 +643,93 @@ class ConversationHistory:
             row = await cursor.fetchone()
         return (row[0], row[1], row[2]) if row else None
 
+    # -------------------------------------------------------------------
+    # Subagent chats — independent message streams under the originating chat
+    # -------------------------------------------------------------------
+
+    async def start_subagent_chat(self, run: SubagentRun) -> None:
+        await self._ensure_schema()
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "INSERT INTO subagent_chats (run_id, channel, user_id, chat_id, label, task) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
+                (
+                    run.run_id,
+                    run.origin_channel,
+                    run.origin_user_id,
+                    run.origin_chat_id,
+                    run.label or run.agent or run.run_id,
+                    run.task,
+                ),
+            )
+            await db.execute(
+                "INSERT INTO subagent_messages (run_id, message) VALUES (?, ?)",
+                (run.run_id, json.dumps({"role": "user", "content": run.task})),
+            )
+            await db.commit()
+
+    async def append_subagent_messages(self, run_id: str, messages: list[dict]) -> None:
+        if not messages:
+            return
+        await self._ensure_schema()
+        async with aiosqlite.connect(self.db_path) as db:
+            # An in-flight run can still finish after /new. Only append if its
+            # owning chat record still exists, so clearing a chat removes its history.
+            await db.executemany(
+                "INSERT INTO subagent_messages (run_id, message) "
+                "SELECT run_id, ? FROM subagent_chats WHERE run_id = ?",
+                [(to_json(message, fallback=str).decode(), run_id) for message in messages],
+            )
+            await db.commit()
+
+    async def save_subagent_payload(self, run_id: str, payload: dict[str, Any]) -> None:
+        await self._ensure_schema()
+        async with aiosqlite.connect(self.db_path) as db:
+            await db.execute(
+                "UPDATE subagent_chats SET payload = ? WHERE run_id = ?",
+                (to_json(payload, fallback=str).decode(), run_id),
+            )
+            await db.commit()
+
+    async def get_subagent_payload(
+        self, channel: str, user_id: str, chat_id: str, run_id: str
+    ) -> dict[str, Any] | None:
+        await self._ensure_schema()
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "SELECT payload FROM subagent_chats "
+                "WHERE channel = ? AND user_id = ? AND chat_id = ? AND run_id = ?",
+                (channel, user_id, chat_id, run_id),
+            )
+            row = await cursor.fetchone()
+        return json.loads(row[0]) if row and row[0] else None
+
+    async def list_subagent_chats(
+        self, origin: tuple[str, str, str] | None = None
+    ) -> list[dict[str, str]]:
+        await self._ensure_schema()
+        where = "WHERE channel = ? AND user_id = ? AND chat_id = ?" if origin is not None else ""
+        async with aiosqlite.connect(self.db_path) as db:
+            db.row_factory = aiosqlite.Row
+            cursor = await db.execute(
+                "SELECT run_id, channel, user_id, chat_id, label, task, started_at "
+                f"FROM subagent_chats {where} ORDER BY started_at DESC, rowid DESC",
+                origin or (),
+            )
+            return [dict(row) for row in await cursor.fetchall()]
+
+    async def subagent_transcript_rows(
+        self, run_id: str, after: int = 0, limit: int = 500
+    ) -> list[dict[str, Any]]:
+        await self._ensure_schema()
+        async with aiosqlite.connect(self.db_path) as db:
+            cursor = await db.execute(
+                "SELECT id, message, created_at FROM subagent_messages "
+                "WHERE run_id = ? AND id > ? ORDER BY id ASC LIMIT ?",
+                (run_id, max(0, after), limit),
+            )
+            return _session_transcript_rows(await cursor.fetchall())
+
     async def transcript_rows(
         self, channel: str, user_id: str, chat_id: str = "", after: int = 0, limit: int = 500
     ) -> list[dict[str, Any]]:
@@ -631,16 +758,7 @@ class ConversationHistory:
                     "ORDER BY id ASC LIMIT ?",
                     (channel, user_id, chat_id, after, limit),
                 )
-                return [
-                    {
-                        "id": rid,
-                        "source": "session",
-                        "role": "",
-                        "payload": _loads(payload),
-                        "created_at": created_at,
-                    }
-                    for rid, payload, created_at in await cursor.fetchall()
-                ]
+                return _session_transcript_rows(await cursor.fetchall())
             cursor = await db.execute(
                 "SELECT id, role, content, created_at FROM conversation_turns "
                 "WHERE channel = ? AND user_id = ? AND chat_id = ? AND id > ? "
@@ -658,16 +776,12 @@ class ConversationHistory:
                 for rid, role, payload, created_at in await cursor.fetchall()
             ]
 
-    async def list_chats(self) -> list[dict[str, str]]:
+    async def list_chats(self, *, include_subagents: bool = False) -> list[dict[str, str]]:
         """List every known (channel, user_id, chat_id), most-recently-active first.
 
-        Drives the admin Inspect tab. Unions the turn/session/binding tables so a
-        chat appears whichever history mode produced it (and even when it is only
-        bound, e.g. a topic auto-bound before its first message). ``last_active``
-        is the most recent turn/message timestamp (UTC ``datetime('now')`` text,
-        so lexically sortable), or "" for a chat that is only bound. ``agent``
-        is the bound agent ("" when unbound). Ordered newest-active first so the
-        chat you just messaged floats to the top.
+        Includes chats with turns, session messages or bindings. Inspect also
+        includes chats with subagent runs. ``last_active`` is the most recent
+        activity as a UTC timestamp, or "" for a chat that is only bound.
         """
         await self._ensure_schema()
         async with aiosqlite.connect(self.db_path) as db:
@@ -680,6 +794,8 @@ class ConversationHistory:
                     SELECT DISTINCT channel, user_id, chat_id FROM session_messages
                     UNION
                     SELECT DISTINCT channel, user_id, chat_id FROM chat_agent
+                    UNION
+                    SELECT DISTINCT channel, user_id, chat_id FROM subagent_chats WHERE ?
                 ) AS c
                 LEFT JOIN chat_agent AS p
                   ON p.channel = c.channel AND p.user_id = c.user_id
@@ -690,6 +806,8 @@ class ConversationHistory:
                         SELECT channel, user_id, chat_id, created_at FROM conversation_turns
                         UNION ALL
                         SELECT channel, user_id, chat_id, created_at FROM session_messages
+                        UNION ALL
+                        SELECT channel, user_id, chat_id, started_at FROM subagent_chats WHERE ?
                     )
                     GROUP BY channel, user_id, chat_id
                 ) AS a
@@ -697,7 +815,8 @@ class ConversationHistory:
                   AND a.chat_id = c.chat_id
                 ORDER BY a.last_active IS NULL, a.last_active DESC,
                          c.channel, c.user_id, c.chat_id
-                """
+                """,
+                (include_subagents, include_subagents),
             )
             rows = await cursor.fetchall()
         return [

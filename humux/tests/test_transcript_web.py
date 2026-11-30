@@ -4,6 +4,8 @@ entry classification behind the page's progressive disclosures (/weburl)."""
 from __future__ import annotations
 
 import asyncio
+import html
+import re
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
@@ -14,6 +16,7 @@ from api.admin import AgentState, create_admin_app
 from channels.telegram import _MENU_COMMANDS, TelegramChannel
 from core.config_store import ConfigStore
 from core.history import ConversationHistory
+from core.subagents import SubagentRun
 from core.transcript import strip_preamble, to_entries
 
 
@@ -194,6 +197,118 @@ def test_injection_mode_has_text_entries_only(tmp_path) -> None:
     token = asyncio.run(seed())
     entries = _client(tmp_path).get(f"/t/{token}/messages").json()["entries"]
     assert {e["kind"] for e in entries} == {"text"}
+
+
+def test_public_subagent_transcripts_are_separate_and_scoped_to_the_share(tmp_path) -> None:
+    async def seed():
+        history = _history(tmp_path)
+        await history.add_turn("telegram", "u1", "user", "main request", "c1")
+        for run_id, user, task, parent in (
+            ("sub_a", "u1", "first task", ""),
+            ("sub_b", "u1", "nested task", "sub_a"),
+            ("sub_private", "u2", "other user's task", ""),
+        ):
+            await history.start_subagent_chat(
+                SubagentRun(
+                    run_id=run_id,
+                    agent="Ada",
+                    task=task,
+                    label=run_id,
+                    origin_channel="telegram",
+                    origin_user_id=user,
+                    origin_chat_id="c1",
+                    parent_run_id=parent,
+                )
+            )
+            await history.append_subagent_messages(
+                run_id, [{"role": "assistant", "content": f"result of {task}"}]
+            )
+        return await history.web_token("telegram", "u1", "c1")
+
+    token = asyncio.run(seed())
+    client = _client(tmp_path)
+    root = f"/t/{token}"
+    parent = f"{root}/subagents/sub_a"
+    nested = f"{root}/subagents/sub_b"
+    root_page = client.get(root)
+    assert f'href="{parent}"' in root_page.text and f'href="{nested}"' in root_page.text
+    assert "sub_private" not in root_page.text
+    main_feed = client.get(f"{root}/messages").json()
+    assert [entry["text"] for entry in main_feed["entries"]] == ["main request"]
+    child_page = client.get(parent)
+    assert child_page.status_code == 200
+    assert f'href="{root}"' in child_page.text and f'href="{nested}"' in child_page.text
+    assert f'href="{parent}" aria-current="page"' in child_page.text
+    child_feed = client.get(f"{parent}/messages").json()
+    assert [entry["text"] for entry in child_feed["entries"]] == [
+        "first task",
+        "result of first task",
+    ]
+    assert (
+        client.get(f"{parent}/messages", params={"after": child_feed["cursor"]}).json()["entries"]
+        == []
+    )
+    assert client.get(f"{nested}/messages").json()["entries"][0]["text"] == "nested task"
+    assert client.get(f"{root}/subagents/sub_private").status_code == 404
+    assert client.get(f"{root}/subagents/sub_private/messages").status_code == 404
+
+    async def clear():
+        history = _history(tmp_path)
+        await history.clear_session("telegram", "u1", "c1")
+        await history.append_subagent_messages(
+            "sub_a", [{"role": "assistant", "content": "late result after clear"}]
+        )
+        assert await history.subagent_transcript_rows("sub_a") == []
+        assert len(await history.list_subagent_chats(("telegram", "u2", "c1"))) == 1
+
+    asyncio.run(clear())
+    assert client.get(f"{parent}/messages").status_code == 404
+    assert client.get(f"{root}/messages").json()["links"] == []
+
+
+def test_inspect_chats_opens_the_admin_transcript_without_a_share_token(tmp_path) -> None:
+    async def seed():
+        history = _history(tmp_path)
+        await history.append_session_message(
+            "telegram:ada", "u&1", {"role": "user", "content": "private chat"}, "topic/1"
+        )
+        await history.start_subagent_chat(
+            SubagentRun(
+                run_id="sub_admin",
+                agent="Ada",
+                task="private task",
+                origin_channel="telegram:ada",
+                origin_user_id="u&1",
+                origin_chat_id="topic/1",
+            )
+        )
+
+    asyncio.run(seed())
+    client = _client(tmp_path)
+    headers = {"Authorization": "Bearer secret"}
+    tabs = client.get("/partials/inspect-tabs", headers=headers).text
+    assert tabs.index(">Context<") < tabs.index(">Chats<") < tabs.index(">Logs<")
+    assert client.get("/partials/chats").status_code == 401
+    page = client.get("/partials/chats", headers=headers)
+    url = html.unescape(re.search(r'href="([^"]+)"', page.text)[1])
+    path, query = url.split("?", 1)
+    assert path == "/admin/chat"
+    shell = client.get(url).text
+    assert 'id="feed"' in shell and 'id="think-toggle"' in shell
+    assert "private chat" not in shell and "private task" not in shell
+    assert client.get(f"{path}/messages?{query}").status_code == 401
+    feed = client.get(f"{path}/messages?{query}", headers=headers).json()
+    assert [entry["text"] for entry in feed["entries"]] == ["private chat"]
+    child = feed["links"][1]["url"]
+    assert child in html.unescape(page.text)
+    child_path, child_query = child.split("?", 1)
+    assert [
+        entry["text"]
+        for entry in client.get(f"{child_path}/messages?{child_query}", headers=headers).json()[
+            "entries"
+        ]
+    ] == ["private task"]
+    assert client.get("/t/sub_admin/messages").status_code == 404
 
 
 # ── Classification details ──────────────────────────────────────────────────

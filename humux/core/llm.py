@@ -11,6 +11,7 @@ import random
 import re
 import time
 from collections import OrderedDict
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any, cast
 from urllib.parse import urlsplit
@@ -43,14 +44,15 @@ reasoning_log.setLevel(logging.WARNING)
 
 # ── Inference-payload capture (admin Inspect tab, #99) ─────────────────────
 # Last full request sent to the model, per conversation context — the exact
-# system prompt + history window + tool defs that ran. In-memory only, bounded;
-# the agent sets the context for a turn, generate() records the payload, the
-# admin Inspect tab reads it back. ponytail: process-global dict, fine for one
-# agent process; move onto the agent instance if multi-tenant ever lands.
+# system prompt + history window + tool defs that ran. The bounded in-memory
+# capture serves live turns. Subagent contexts also provide a durable writer.
 # Context key = (channel, user_id, chat_id, run_id) — the ConversationHistory
 # triple plus a subagent run id ("" for a main turn), so a fan-out of children
 # is inspectable per run instead of clobbering the parent's slot.
 _capture_ctx: contextvars.ContextVar = contextvars.ContextVar("humux_llm_capture_ctx", default=None)
+_capture_writer: contextvars.ContextVar[Callable[[dict[str, Any]], Awaitable[None]] | None] = (
+    contextvars.ContextVar("humux_llm_capture_writer", default=None)
+)
 # The agent slug whose turn is running, so token usage can be attributed per
 # agent for the dashboard (#199 flw). Empty = unknown (subagents/system tasks).
 _usage_agent: contextvars.ContextVar = contextvars.ContextVar("humux_llm_usage_agent", default="")
@@ -58,16 +60,22 @@ _LAST_SENT: OrderedDict[tuple[str, str, str, str], dict[str, Any]] = OrderedDict
 _CAPTURE_CAP = 100  # ponytail: LRU cap; bump if you watch >100 live chats
 
 
-def set_capture_context(ctx: tuple[str, str, str, str] | None) -> Any:
+def set_capture_context(
+    ctx: tuple[str, str, str, str] | None,
+    *,
+    persist: Callable[[dict[str, Any]], Awaitable[None]] | None = None,
+) -> Any:
     """Bind the conversation context that generate() should record under.
 
     Pass ``None`` to suppress capture entirely. Returns a token for
     :func:`reset_capture_context`."""
-    return _capture_ctx.set(ctx)
+    return _capture_ctx.set(ctx), _capture_writer.set(persist)
 
 
 def reset_capture_context(token: Any) -> None:
-    _capture_ctx.reset(token)
+    ctx_token, writer_token = token
+    _capture_ctx.reset(ctx_token)
+    _capture_writer.reset(writer_token)
 
 
 def set_usage_agent(name: str) -> Any:
@@ -95,9 +103,7 @@ def get_sent_payload(ctx: tuple[str, str, str, str]) -> dict[str, Any] | None:
 
 
 def list_captured() -> list[tuple[str, str, str, str]]:
-    """Keys of every captured payload, newest first — the admin Inspect tab
-    merges these with the chat list so subagent runs (which never appear in
-    ConversationHistory) still get an entry."""
+    """Keys of the in-memory payload cache, newest first."""
     return list(reversed(_LAST_SENT.keys()))
 
 
@@ -652,6 +658,9 @@ class LLMClient:
             "tools": list(tools),
         }
         record_sent_payload(_capture_ctx.get(), payload)
+        persist = _capture_writer.get()
+        if persist is not None:
+            await persist(payload)
         if self.provider == "anthropic":
             client_any = cast(Any, self._client)
             messages_client = cast(Any, getattr(client_any, "messages"))  # type: ignore[attr-defined]
@@ -699,6 +708,8 @@ class LLMClient:
             usage = _anthropic_usage(response)
             await self._record_usage(resolved_model, response, usage)
             payload["usage"] = usage  # backfill real context size for Inspect (#116)
+            if persist is not None:
+                await persist(payload)
             return LLMResponse(
                 text="\n".join(text_parts).strip(),
                 tool_calls=tool_calls,
@@ -713,6 +724,8 @@ class LLMClient:
         if result.reasoning:
             reasoning_log.info("%s", result.reasoning)
         payload["usage"] = result.usage  # backfill real context size for Inspect (#116)
+        if persist is not None:
+            await persist(payload)
         return result
 
     async def _generate_chat(

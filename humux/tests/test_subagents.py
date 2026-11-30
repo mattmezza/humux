@@ -10,11 +10,12 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import pytest
+from anthropic.types import TextBlock, ThinkingBlock, ToolUseBlock
 
 from core.agents import Agent
 from core.config import Config
 from core.job_store import VALID_TYPES, JobStore
-from core.llm import LLMResponse, LLMToolCall
+from core.llm import LLMClient, LLMResponse, LLMToolCall, clear_captured
 from core.subagents import (
     FILE_HANDOFF_INSTRUCTION,
     SubagentRegistry,
@@ -26,6 +27,7 @@ from core.subagents import (
     resolve_cap,
     short_summary,
 )
+from core.transcript import to_entries
 
 # ---------------------------------------------------------------------------
 # narrow_scope — inherit, never widen ([] / None == "all")
@@ -165,6 +167,74 @@ def agent(tmp_path, monkeypatch):
     cfg.memory.embedding.enabled = False  # keep retrieval lexical (no model load)
     cfg.history.mode = "injection"  # exercises the windowed add_turn/get_messages store
     return AgentCore(cfg)
+
+
+@pytest.mark.asyncio
+async def test_running_subagent_records_messages_and_latest_context_in_sqlite(agent, monkeypatch):
+    from core.agent import AgentCore
+
+    origin = ("telegram", "reader", "topic")
+    client = agent.llm = LLMClient("anthropic", "test-key")
+    monkeypatch.setattr(client, "_record_usage", AsyncMock())
+    monkeypatch.setattr(agent, "_execute_tool", AsyncMock(return_value={"finding": "evidence"}))
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def generate(**request):
+        if len(request["messages"]) == 1:
+            return SimpleNamespace(
+                content=[
+                    ThinkingBlock(type="thinking", thinking="check sources", signature="test"),
+                    ToolUseBlock(type="tool_use", id="call1", name="search", input={"q": "source"}),
+                ],
+                usage=SimpleNamespace(input_tokens=10, output_tokens=5),
+                stop_reason="tool_use",
+            )
+        entered.set()
+        await release.wait()
+        return SimpleNamespace(
+            content=[TextBlock(type="text", text="final answer")],
+            usage=SimpleNamespace(input_tokens=25, output_tokens=3),
+            stop_reason="end_turn",
+        )
+
+    client._client = SimpleNamespace(messages=SimpleNamespace(create=generate))
+    task = asyncio.create_task(
+        agent.run_subagent(
+            task="research sources",
+            origin_channel=origin[0],
+            origin_user_id=origin[1],
+            origin_chat_id=origin[2],
+        )
+    )
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        restarted = AgentCore(agent.config)
+        [stored] = await restarted.history.list_subagent_chats(origin)
+        run_id = stored["run_id"]
+        assert restarted.subagents.get(run_id) is None
+        rows = await restarted.history.subagent_transcript_rows(run_id)
+        entries = to_entries(rows)
+        assert [entry["kind"] for entry in entries] == [
+            "text",
+            "reasoning",
+            "tool_call",
+            "tool_result",
+        ]
+        assert entries[0]["text"] == "research sources"
+        assert entries[2]["name"] == entries[3]["name"] == "search"
+        context = await restarted.history.get_subagent_payload(*origin, run_id)
+        assert context["messages"][-1]["content"][0]["type"] == "tool_result"
+    finally:
+        release.set()
+        result = await task
+        clear_captured()
+
+    assert result["result"] == "final answer"
+    after = await restarted.history.subagent_transcript_rows(run_id, after=rows[-1]["id"])
+    assert [entry["text"] for entry in to_entries(after)] == ["final answer"]
+    context = await restarted.history.get_subagent_payload(*origin, run_id)
+    assert context["usage"]["input_tokens"] == 25
 
 
 @pytest.mark.asyncio

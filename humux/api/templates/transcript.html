@@ -38,6 +38,7 @@
     }
   }
   * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
   html { -webkit-text-size-adjust: 100%; }
   body {
     margin: 0;
@@ -91,6 +92,33 @@
   .share.copied .link { display: none; }
   .share.copied .check, .share.copied .copied-label { display: block; }
   .share[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+
+  .chat-nav {
+    max-width: 46rem;
+    margin: 0 auto;
+    padding: 0 1.25rem .65rem;
+    font-size: .85rem;
+  }
+  .chat-nav summary { cursor: pointer; color: var(--accent); }
+  .chat-nav details { margin-top: .25rem; }
+  .chat-nav ul {
+    list-style: none;
+    padding: 0;
+    margin: .25rem 0 0;
+    max-height: 35vh;
+    overflow: auto;
+  }
+  .chat-nav li a {
+    display: block;
+    padding: .25rem .5rem;
+    border-radius: .3rem;
+    overflow-wrap: anywhere;
+  }
+  .chat-nav a[aria-current="page"] {
+    background: var(--bubble);
+    color: var(--ink);
+    font-weight: 600;
+  }
 
   /* Live state — a quiet floating pill, out of the reading column. */
   .live {
@@ -292,7 +320,7 @@
   <div class="bar">
     <a href="https://humux.dev" class="brand" target="_blank" rel="noopener">
       {% include "partials/brand_logo.html" %}
-      <span class="name">{{ agent_name }}</span>
+      <span class="name" id="chat-name">{{ agent_name }}</span>
     </a>
     <button class="share" id="think-toggle" type="button" aria-pressed="false"
             title="Always expand thinking">💭 thinking</button>
@@ -309,6 +337,17 @@
       <span class="copied-label">Copied</span>
     </button>
   </div>
+  <nav class="chat-nav" id="chat-nav" aria-label="Chat navigation"{% if not admin and not links %} hidden{% endif %}>
+    {% if admin %}<a href="/admin?tab=inspect&amp;inspectsub=chats">← Chats</a>{% endif %}
+    <details id="chat-picker"{% if not links %} hidden{% endif %}>
+      <summary>Switch conversation</summary>
+      <ul id="chat-links">
+        {% for link in links %}
+        <li><a href="{{ link.url }}"{% if link.current %} aria-current="page"{% endif %}>{{ link.label }}</a></li>
+        {% endfor %}
+      </ul>
+    </details>
+  </nav>
 </header>
 
 <main id="feed" aria-live="polite">
@@ -318,10 +357,16 @@
 <button id="pill" type="button">↓ new messages</button>
 <div class="live" id="live"><span class="dot"></span><span id="live-label">updating live</span></div>
 
-<script>
+<script nonce="{{ nonce }}">
 (function () {
   "use strict";
-  var TOKEN = {{ token | tojson }};
+  var messagesUrl = new URL({{ messages_url | tojson }}, location.origin);
+  var admin = {{ admin | tojson }};
+  var chatName = document.getElementById("chat-name");
+  var chatNav = document.getElementById("chat-nav");
+  var chatPicker = document.getElementById("chat-picker");
+  var chatLinks = document.getElementById("chat-links");
+  var lastLinks = linksKey({{ links | tojson }});
   var feed = document.getElementById("feed");
   var empty = document.getElementById("empty");
   var pill = document.getElementById("pill");
@@ -654,6 +699,30 @@
   });
 
   // -- polling ---------------------------------------------------------------
+  function linksKey(links) {
+    return JSON.stringify(links.map(function (link) { return [link.label, link.url, link.current]; }));
+  }
+
+  function updateChat(data) {
+    if (data.agent_name !== chatName.textContent) {
+      chatName.textContent = document.title = data.agent_name;
+    }
+    var links = linksKey(data.links);
+    if (links === lastLinks) return;
+    lastLinks = links;
+    chatLinks.replaceChildren(...data.links.map(function (link) {
+      var item = document.createElement("li");
+      var a = document.createElement("a");
+      a.href = link.url;
+      a.textContent = link.label;
+      if (link.current) a.setAttribute("aria-current", "page");
+      item.appendChild(a);
+      return item;
+    }));
+    chatPicker.hidden = !data.links.length;
+    chatNav.hidden = !admin && chatPicker.hidden;
+  }
+
   function setLive(ok) {
     live.classList.toggle("down", !ok);
     liveLabel.textContent = ok ? "updating live" : "reconnecting…";
@@ -661,11 +730,20 @@
 
   async function poll() {
     try {
-      var resp = await fetch("/t/" + encodeURIComponent(TOKEN) + "/messages?after=" + cursor, {
-        headers: { "Accept": "application/json" }
-      });
+      messagesUrl.searchParams.set("after", cursor);
+      var headers = { "Accept": "application/json" };
+      if (admin) headers.Authorization = "Bearer " + (localStorage.getItem("admin_api_key") || "");
+      var resp = await fetch(messagesUrl, { headers: headers });
+      if (resp.status === 401 || resp.status === 404) {
+        live.hidden = true;
+        updateChat({ agent_name: "Chat", links: [] });
+        empty.textContent = resp.status === 401 ? "Sign in to Inspect to open this chat." : "Chat not found.";
+        feed.replaceChildren(empty);
+        return;
+      }
       if (!resp.ok) throw new Error(resp.status);
       var data = await resp.json();
+      updateChat(data);
       fails = 0;
       setLive(true);
       cursor = data.cursor;

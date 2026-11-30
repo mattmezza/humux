@@ -1306,7 +1306,7 @@
     // Inspect tab: Context (payload inspector) | Logs.
     function inspectTabs() {
       return subTabs({
-        subs: { context: '/partials/inspect', logs: '/partials/logs' },
+        subs: { context: '/partials/inspect', chats: '/partials/chats', logs: '/partials/logs' },
         param: 'inspectsub', storageKey: 'inspect_sub', container: '#inspect-sub', fallback: 'context'
       });
     }

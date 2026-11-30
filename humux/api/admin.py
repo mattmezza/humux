@@ -48,7 +48,7 @@ from core.config import CompactionConfig, search_ready
 from core.config_store import ConfigStore
 from core.decisions import typesafe_api_key
 from core.goal_decomposition import classify_complexity, decompose_goal
-from core.llm import LLMClient, get_sent_payload, list_captured
+from core.llm import LLMClient, get_sent_payload
 from core.log_streams import current_stream, current_subagent
 from core.prompt_builder import (
     build_prompt_sections,
@@ -61,6 +61,7 @@ from core.wacli import WacliManager
 
 if TYPE_CHECKING:
     from core.agent import AgentCore
+    from core.history import ConversationHistory
     from core.secret_store import SecretStore
     from core.skills import SkillsStore
 
@@ -145,6 +146,44 @@ def _render_partial(template_name: str, **ctx: object) -> HTMLResponse:
     """Render a partial template (no base layout) for HTMX swaps."""
     tmpl = _jinja_env.get_template(template_name)
     return HTMLResponse(tmpl.render(**ctx))
+
+
+def _chat_query(origin: tuple[str, str, str], run_id: str = "") -> str:
+    channel, user_id, chat_id = origin
+    params = {"channel": channel, "user_id": user_id, "chat_id": chat_id}
+    if run_id:
+        params["run_id"] = run_id
+    return urllib.parse.urlencode(params)
+
+
+def _admin_chat_url(origin: tuple[str, str, str], run_id: str = "") -> str:
+    return f"/admin/chat?{_chat_query(origin, run_id)}"
+
+
+def _render_transcript(
+    messages_url: str,
+    *,
+    agent_name: str = "Chat",
+    links: list[dict] | None = None,
+    admin: bool = False,
+) -> HTMLResponse:
+    nonce = secrets.token_urlsafe(18)
+    page = _render(
+        "transcript.html",
+        messages_url=messages_url,
+        agent_name=agent_name,
+        links=links or [],
+        admin=admin,
+        nonce=nonce,
+    )
+    page.headers["X-Robots-Tag"] = "noindex, nofollow"
+    page.headers["Cache-Control"] = "no-store"
+    page.headers["Referrer-Policy"] = "no-referrer"
+    page.headers["Content-Security-Policy"] = (
+        f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+        "connect-src 'self'; base-uri 'none'; frame-ancestors 'none'"
+    )
+    return page
 
 
 def _humanize_ts(ts_utc: str, now: datetime, tz: str = "UTC") -> str:
@@ -1438,45 +1477,102 @@ def create_admin_app(
             },
         )
 
-    # ── Read-only live web transcript (share token from /weburl) ──────────────
-    # No auth dependency: the 32-byte urlsafe token in the path IS the credential,
-    # the same trade the public artifacts route makes. A token maps to exactly one
-    # (channel, user_id, chat_id), so one link never exposes another conversation.
+    auth = _make_auth_dependency(config_store, secret_store)
 
-    async def _transcript_context(token: str):
+    # A public share token grants access to one conversation and its subagent
+    # runs. The admin viewer serves the same UI with bearer-authenticated data.
+    async def _shared_chat(token: str) -> tuple[ConversationHistory, tuple[str, str, str]]:
         history = await _history_from_config(config_store)
-        ctx = await history.resolve_web_token(token)
-        return history, ctx
+        origin = await history.resolve_web_token(token)
+        if origin is None:
+            raise HTTPException(404, "Chat not found")
+        return history, origin
+
+    async def _transcript_metadata(
+        history: ConversationHistory,
+        origin: tuple[str, str, str],
+        run_id: str,
+        token: str = "",
+    ) -> tuple[str, list[dict]]:
+        runs = await history.list_subagent_chats(origin)
+        selected = next((run for run in runs if run["run_id"] == run_id), None)
+        if run_id and selected is None:
+            raise HTTPException(404, "Subagent chat not found")
+
+        def chat_url(child_id: str = "") -> str:
+            if token:
+                return f"/t/{token}/subagents/{child_id}" if child_id else f"/t/{token}"
+            return _admin_chat_url(origin, child_id)
+
+        name = await history.get_chat_agent(*origin)
+        name = name or await config_store.get("agent.name") or "Assistant"
+        links = []
+        if runs:
+            links.append({"label": f"Main chat · {name}", "url": chat_url(), "current": not run_id})
+            labels = collections.Counter(run["label"] for run in runs)
+            for run in runs:
+                label, child_id = run["label"], run["run_id"]
+                links.append(
+                    {
+                        "label": f"{label} · {child_id}" if labels[label] > 1 else label,
+                        "url": chat_url(child_id),
+                        "current": child_id == run_id,
+                    }
+                )
+        return selected["label"] if selected else name, links
+
+    async def _transcript_feed(
+        history: ConversationHistory,
+        origin: tuple[str, str, str],
+        run_id: str,
+        after: int,
+        token: str = "",
+    ) -> JSONResponse:
+        name, links = await _transcript_metadata(history, origin, run_id, token)
+        rows = (
+            await history.subagent_transcript_rows(run_id, after=after)
+            if run_id
+            else await history.transcript_rows(*origin, after=after)
+        )
+        return JSONResponse(
+            {
+                "agent_name": name,
+                "links": links,
+                "entries": to_entries(rows),
+                "cursor": rows[-1]["id"] if rows else max(0, after),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.get("/t/{token}", response_model=None)
-    async def transcript_page(token: str) -> Response:
-        history, ctx = await _transcript_context(token)
-        if ctx is None:
-            return Response("Not found", status_code=404, media_type="text/plain")
-        channel, user_id, chat_id = ctx
-        name = await history.get_chat_agent(channel, user_id, chat_id)
-        name = name or await config_store.get("agent.name") or "Assistant"
-        page = _render("transcript.html", agent_name=name, token=token)
-        # Not indexable and never cached: the URL is a secret, and a stale copy
-        # would show a frozen transcript.
-        page.headers["X-Robots-Tag"] = "noindex, nofollow"
-        page.headers["Cache-Control"] = "no-store"
-        return page
+    @app.get("/t/{token}/subagents/{run_id}", response_model=None)
+    async def transcript_page(token: str, run_id: str = "") -> Response:
+        history, origin = await _shared_chat(token)
+        name, links = await _transcript_metadata(history, origin, run_id, token)
+        path = f"/t/{token}/subagents/{run_id}" if run_id else f"/t/{token}"
+        return _render_transcript(f"{path}/messages", agent_name=name, links=links)
 
     @app.get("/t/{token}/messages", response_model=None)
-    async def transcript_messages(token: str, after: int = 0) -> Response:
-        """Typed entries recorded after cursor ``after``, plus the new cursor."""
-        history, ctx = await _transcript_context(token)
-        if ctx is None:
-            return Response("Not found", status_code=404, media_type="text/plain")
-        rows = await history.transcript_rows(*ctx, after=after)
-        payload = {
-            "entries": to_entries(rows),
-            "cursor": rows[-1]["id"] if rows else max(0, after),
-        }
-        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+    @app.get("/t/{token}/subagents/{run_id}/messages", response_model=None)
+    async def transcript_messages(token: str, run_id: str = "", after: int = 0) -> Response:
+        history, origin = await _shared_chat(token)
+        return await _transcript_feed(history, origin, run_id, after, token)
 
-    auth = _make_auth_dependency(config_store, secret_store)
+    @app.get("/admin/chat")
+    async def admin_transcript_page(
+        channel: str = "", user_id: str = "", chat_id: str = "", run_id: str = ""
+    ) -> HTMLResponse:
+        # Top-level navigation cannot send the bearer header, so serve the
+        # viewer shell and let its same-origin poll authenticate like the dashboard.
+        query = _chat_query((channel, user_id, chat_id), run_id)
+        return _render_transcript(f"/admin/chat/messages?{query}", admin=True)
+
+    @app.get("/admin/chat/messages", dependencies=[Depends(auth)])
+    async def admin_transcript_messages(
+        channel: str = "", user_id: str = "", chat_id: str = "", run_id: str = "", after: int = 0
+    ) -> JSONResponse:
+        history = await _history_from_config(config_store)
+        return await _transcript_feed(history, (channel, user_id, chat_id), run_id, after)
 
     async def _resolved_config():
         """Export the Config with ``${vault:NAME}`` references resolved.
@@ -4480,44 +4576,46 @@ def create_admin_app(
 
     async def _inspect_partial() -> HTMLResponse:
         history = await _history_from_config(config_store)
-        chats = await history.list_chats()
+        chats = await history.list_chats(include_subagents=True)
         tz = await config_store.get("agent.timezone") or "UTC"
         now = datetime.now(UTC)
         for c in chats:
             c["run_id"] = c["label"] = c["task"] = c["status"] = ""
             c["last_active_h"] = _humanize_ts(c.get("last_active", ""), now, tz)
-        # Subagent runs never write to ConversationHistory, so their captured
-        # payloads would be unreachable from the list. Append one synthetic row
-        # per captured key that carries a run id (newest first), leaving the
-        # main-chat rows above untouched. The registry supplies the label/agent/
-        # task so the row is nameable instead of an opaque run id — it keeps
-        # fewer finished runs than the payload cache, hence the .get fallback.
-        runs = {r.run_id: r for r in _subagent_runs()}
-        for channel, user_id, chat_id, run_id in list_captured():
-            if run_id:
-                run = runs.get(run_id)
-                chats.append(
-                    {
-                        "channel": channel,
-                        "user_id": user_id,
-                        "chat_id": chat_id,
-                        "run_id": run_id,
-                        "label": (run.label or run.agent) if run else "",
-                        "task": (run.task or "")[:120] if run else "",
-                        "status": run.status if run else "",
-                        "last_active_h": run.elapsed_str if run else "",
-                    }
-                )
+        live_runs = {r.run_id: r for r in _subagent_runs()}
+        for chat in await history.list_subagent_chats():
+            run = live_runs.get(chat["run_id"])
+            chat["task"] = chat["task"][:120]
+            chat["status"] = run.status if run else ""
+            chat["last_active_h"] = _humanize_ts(chat["started_at"], now, tz)
+            chats.append(chat)
         return _render_partial("partials/inspect.html", chats=chats)
 
     @app.get("/partials/inspect-tabs", dependencies=[Depends(auth)])
     async def partial_inspect_tabs() -> HTMLResponse:
-        """Inspect tab wrapper — Context (payload inspector) + Logs sub-tabs.
-
-        Thin shell; each sub-tab lazy-loads its own partial (/partials/inspect
-        and /partials/logs) via htmx so Logs polling only runs while shown.
-        """
+        """Inspect tab wrapper for Context, Chats and Logs."""
         return _render_partial("partials/inspect_tabs.html")
+
+    @app.get("/partials/chats", dependencies=[Depends(auth)])
+    async def partial_chats() -> HTMLResponse:
+        history = await _history_from_config(config_store)
+        chats = await history.list_chats(include_subagents=True)
+        telegram_chats = [
+            chat for chat in chats if chat["channel"].split(":", 1)[0] == "telegram"
+        ]
+        await _resolve_chat_titles(agent_state.agent, telegram_chats)
+        subagents = collections.defaultdict(list)
+        for run in await history.list_subagent_chats():
+            origin = (run["channel"], run["user_id"], run["chat_id"])
+            run["url"] = _admin_chat_url(origin, run["run_id"])
+            subagents[origin].append(run)
+        tz = await config_store.get("agent.timezone") or "UTC"
+        now = datetime.now(UTC)
+        for chat in chats:
+            origin = (chat["channel"], chat["user_id"], chat["chat_id"])
+            chat["url"] = _admin_chat_url(origin)
+            chat["last_active_h"] = _humanize_ts(chat["last_active"], now, tz)
+        return _render_partial("partials/chats.html", chats=chats, subagents=subagents)
 
     @app.get("/partials/inspect", dependencies=[Depends(auth)])
     async def partial_inspect() -> HTMLResponse:
@@ -4531,11 +4629,12 @@ def create_admin_app(
     ) -> HTMLResponse:
         """Render the last-sent inference payload for one context (#99).
 
-        Reads the in-memory capture keyed by (channel, user_id, chat_id, run_id)
-        — run_id "" for a main turn, a subagent run id otherwise — the exact
-        system/messages/tools/model that generate() last sent. Empty until the
-        context has had a turn since the agent started."""
-        payload = get_sent_payload((channel, user_id, chat_id, run_id))
+        Main turns use the live capture. Subagent runs save the capture in history."""
+        if run_id:
+            history = await _history_from_config(config_store)
+            payload = await history.get_subagent_payload(channel, user_id, chat_id, run_id)
+        else:
+            payload = get_sent_payload((channel, user_id, chat_id, ""))
         meta: dict[str, object] | None = None
         system = ""
         messages: list = []
@@ -4598,7 +4697,10 @@ def create_admin_app(
                 ensure_ascii=False,
                 default=str,
             )
-        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", f"{channel}-{chat_id or 'default'}").strip("_")
+        name = f"{channel}-{chat_id or 'default'}"
+        if run_id:
+            name = f"{name}-{run_id}"
+        safe = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("_")
         download_name = f"inspect-{safe or 'payload'}.json"
         return _render_partial(
             "partials/inspect_payload.html",
@@ -5574,7 +5676,7 @@ async def _agent_store_from_config(config_store: ConfigStore):
     return AgentStore(db_path=db_path, seed_dir=seed_dir, default_identity=default_identity)
 
 
-async def _history_from_config(config_store: ConfigStore):
+async def _history_from_config(config_store: ConfigStore) -> ConversationHistory:
     from core.history import ConversationHistory
 
     db_path = await config_store.get("history.db_path") or "data/history.db"
