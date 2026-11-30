@@ -198,23 +198,20 @@ https://your-agent.example/t/<token>
   `no-store` and `X-Robots-Tag: noindex`.
 - **Read-only** — there is no way to send a message, change settings, or reach any
   other part of the admin app from it. The system prompt is never included.
-- **Reading view** — user turns as tinted bubbles, agent turns as plain prose with
-  light markdown (code blocks, bold/italic, links), automatic light/dark, and a small
-  floating pill at the bottom of the screen that says "updating live" — it greys out
-  and says "reconnecting…" while polling fails, and steps aside when the
-  "↓ new messages" pill appears. A share button in the top right copies the page link
-  to the clipboard.
+- **Reading view** — the transcript uses the dark Humux admin theme and groups
+  messages by date. On a phone, use **Switch** in the header to open another run.
+  On a wide screen, the conversation list stays alongside the transcript.
+  **Jump to latest** appears when you scroll up and changes to **New messages**
+  when more arrive. The top-right copy button copies the current page link.
 - **Progressive disclosure** — the agent's chain-of-thought and tool activity sit
-  between messages as muted one-line chips ("💭 thinking", "🔧 web_search (+2 more)").
+  between messages as collapsed sections ("Thinking", "web_search (+2 more)").
   Click one to expand reasoning as quiet prose and tool calls as a collapsible JSON
   tree — arguments and results render as an indented, colour-coded structure you can
   fold open a level at a time (nested objects start collapsed, showing `{…} 4 keys`),
   with long strings clipped behind a "more" toggle; non-JSON results stay as wrapped
-  monospace text. The primary reading flow stays clean. A **💭 thinking** toggle in
-  the top bar switches to always-expanded reasoning — every chip on the page opens,
-  and new ones arrive open — for when you are following the agent's work rather than
-  reading the conversation. It is a per-browser preference, remembered across visits
-  and private to whoever is looking. The main chat records tool round-trips in
+  monospace text. The **Thinking** toggle in the top bar opens all existing and
+  incoming reasoning sections. The browser remembers your preference across visits.
+  The main chat records tool round-trips in
   `session` history mode and shows text turns in `injection` mode. Subagent
   transcripts record tool activity in both modes.
 

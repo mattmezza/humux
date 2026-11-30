@@ -93,10 +93,13 @@ def test_page_renders_with_agent_name(tmp_path) -> None:
     token = asyncio.run(seed())
     resp = _client(tmp_path).get(f"/t/{token}")
     assert resp.status_code == 200
-    assert "Ada" in resp.text
+    assert '<h1 class="chat-name" id="chat-name">Ada</h1>' in resp.text
     assert 'class="brand" target="_blank" rel="noopener"' in resp.text
     assert 'fill="#6c9"' in resp.text
-    assert "Nothing here yet" in resp.text
+    assert "<span>humux</span>" in resp.text
+    assert "Loading transcript" in resp.text
+    assert 'href="/static/transcript.css"' in resp.text
+    assert "style-src 'self'" in resp.headers["content-security-policy"]
     assert resp.headers["cache-control"] == "no-store"
     assert "noindex" in resp.headers["x-robots-tag"]
 
