@@ -24,12 +24,12 @@ from base64 import urlsafe_b64encode
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Annotated, Any, cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import httpx
 import requests as http_requests
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.responses import (
     FileResponse,
     HTMLResponse,
@@ -4623,23 +4623,74 @@ def create_admin_app(
         return _render_partial("partials/inspect_tabs.html")
 
     @app.get("/partials/chats", dependencies=[Depends(private_read_auth)])
-    async def partial_chats() -> HTMLResponse:
+    async def partial_chats(
+        page: Annotated[int, Query(ge=1, le=2**31 - 1)] = 1,
+        q: Annotated[str, Query(max_length=256)] = "",
+    ) -> HTMLResponse:
+        """Page the live recent-first order; new activity can move chats between pages."""
+
+        def origin_of(row: dict[str, str]) -> tuple[str, str, str]:
+            return row["channel"], row["user_id"], row["chat_id"]
+
         history = await _history_from_config(config_store)
-        chats = await history.list_chats(include_subagents=True)
-        telegram_chats = [chat for chat in chats if chat["channel"].split(":", 1)[0] == "telegram"]
-        await _resolve_chat_titles(agent_state.agent, telegram_chats)
+        page_size = 25
+        offset = (page - 1) * page_size
+        q = q.strip()
+        if q:
+            # Titles are resolved from Telegram, not stored in SQLite. An explicit
+            # search must consider all titles and run labels before taking a page.
+            chats = await history.list_chats(include_subagents=True)
+            candidates = chats
+        else:
+            chats = await history.list_chats(
+                include_subagents=True, limit=page_size + 1, offset=offset
+            )
+            if not chats and page > 1:
+                # History may have been cleared since the page link was rendered.
+                page = 1
+                chats = await history.list_chats(include_subagents=True, limit=page_size + 1)
+            candidates = chats[:page_size]
+
+        await _resolve_chat_titles(
+            agent_state.agent,
+            [chat for chat in candidates if chat["channel"].split(":", 1)[0] == "telegram"],
+        )
+        origins = None if q else [origin_of(chat) for chat in candidates]
         subagents = collections.defaultdict(list)
-        for run in await history.list_subagent_chats():
-            origin = (run["channel"], run["user_id"], run["chat_id"])
-            run["url"] = _admin_chat_url(origin, run["run_id"])
-            subagents[origin].append(run)
+        for run in await history.list_subagent_chats(origins=origins):
+            subagents[origin_of(run)].append(run)
+
+        if q:
+            needle = q.casefold()
+            matches = []
+            for chat in chats:
+                searchable = [chat.get("title", ""), *origin_of(chat), chat["agent"]]
+                searchable.extend(run["label"] for run in subagents.get(origin_of(chat), ()))
+                if needle in " ".join(searchable).casefold():
+                    matches.append(chat)
+            if offset >= len(matches):
+                page, offset = 1, 0
+            chats = matches[offset : offset + page_size + 1]
+
+        has_next = len(chats) > page_size
+        chats = chats[:page_size]
         tz = await config_store.get("agent.timezone") or "UTC"
         now = datetime.now(UTC)
         for chat in chats:
-            origin = (chat["channel"], chat["user_id"], chat["chat_id"])
+            origin = origin_of(chat)
             chat["url"] = _admin_chat_url(origin)
             chat["last_active_h"] = _humanize_ts(chat["last_active"], now, tz)
-        response = _render_partial("partials/chats.html", chats=chats, subagents=subagents)
+            for run in subagents.get(origin, ()):
+                run["url"] = _admin_chat_url(origin, run["run_id"])
+        response = _render_partial(
+            "partials/chats.html",
+            chats=chats,
+            subagents=subagents,
+            page=page,
+            has_next=has_next,
+            q=q,
+            search_suffix=f"&{urllib.parse.urlencode({'q': q})}" if q else "",
+        )
         response.headers["Cache-Control"] = "no-store"
         return response
 

@@ -1,11 +1,16 @@
-<div class="card" x-data="{ filter: '' }">
+<div class="card chats-page" hx-target="this" hx-swap="outerHTML show:top" hx-sync="this:replace">
+  <form class="flex flex-wrap items-center gap-2 mb-3" hx-get="/partials/chats">
+    <input type="search" name="q" class="input-sm" maxlength="256" value="{{ q }}" placeholder="Filter chats…" aria-label="Filter chats">
+    <button type="submit" class="btn btn-sm">Filter</button>
+    {% if q %}
+    <button type="button" class="btn btn-ghost btn-sm" hx-get="/partials/chats">Clear filter</button>
+    {% endif %}
+  </form>
   {% if chats %}
-  <input type="search" class="input-sm mb-3" placeholder="Filter chats…" aria-label="Filter chats" x-model="filter">
   <ul class="flex flex-col gap-1">
     {% for chat in chats %}
     {% set runs = subagents.get((chat.channel, chat.user_id, chat.chat_id), []) %}
-    {% set searchable = [chat.title|default(''), chat.channel, chat.chat_id, chat.user_id, chat.agent] + (runs|map(attribute='label')|list) %}
-    <li x-show="{{ searchable|join(' ')|tojson|forceescape }}.toLowerCase().includes(filter.toLowerCase())">
+    <li>
       <a href="{{ chat.url }}" class="btn btn-ghost w-full flex flex-wrap justify-between gap-2 text-left no-underline">
         <span class="flex flex-wrap items-center gap-2 min-w-0">
           <span class="badge-ok">{{ chat.channel or 'Subagent' }}</span>
@@ -17,7 +22,7 @@
         {% if chat.last_active_h %}<span class="text-muted text-xs">{{ chat.last_active_h }}</span>{% endif %}
       </a>
       {% if runs %}
-      <details class="ml-3 mb-2 text-muted text-xs" :open="filter.length > 0">
+      <details class="ml-3 mb-2 text-muted text-xs"{% if q %} open{% endif %}>
         <summary class="cursor-pointer">{{ runs|length }} subagent{{ '' if runs|length == 1 else 's' }}</summary>
         <ul class="flex flex-col gap-1 mt-1 ml-3">
           {% for run in runs %}
@@ -31,6 +36,21 @@
     </li>
     {% endfor %}
   </ul>
+  {% if page > 1 or has_next %}
+  <nav class="flex flex-wrap items-center justify-between gap-2 mt-4" aria-label="Chat pagination">
+    <button type="button" class="btn btn-sm{% if page == 1 %} opacity-40{% endif %}"
+            {% if page > 1 %}hx-get="/partials/chats?page={{ page - 1 }}{{ search_suffix }}"{% else %}disabled{% endif %}>
+      &laquo; Previous
+    </button>
+    <span class="text-muted text-xs">Page {{ page }}</span>
+    <button type="button" class="btn btn-sm{% if not has_next %} opacity-40{% endif %}"
+            {% if has_next %}hx-get="/partials/chats?page={{ page + 1 }}{{ search_suffix }}"{% else %}disabled{% endif %}>
+      Next &raquo;
+    </button>
+  </nav>
+  {% endif %}
+  {% elif q %}
+  <p class="text-muted text-sm">No chats match your filter.</p>
   {% else %}
   <p class="text-muted text-sm">No chats yet.</p>
   {% endif %}

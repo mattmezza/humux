@@ -771,16 +771,30 @@ class ConversationHistory:
         return json.loads(row[0]) if row and row[0] else None
 
     async def list_subagent_chats(
-        self, origin: tuple[str, str, str] | None = None
+        self,
+        origin: tuple[str, str, str] | None = None,
+        *,
+        origins: list[tuple[str, str, str]] | None = None,
     ) -> list[dict[str, str]]:
+        """List runs for one origin, a batch of visible origins, or all origins."""
+        if origin is not None:
+            where = "WHERE channel = ? AND user_id = ? AND chat_id = ?"
+            params = origin
+        elif origins is not None:
+            if not origins:
+                return []
+            values = ", ".join("(?, ?, ?)" for _ in origins)
+            where = f"WHERE (channel, user_id, chat_id) IN (VALUES {values})"
+            params = tuple(value for key in origins for value in key)
+        else:
+            where, params = "", ()
         await self._ensure_schema()
-        where = "WHERE channel = ? AND user_id = ? AND chat_id = ?" if origin is not None else ""
         async with aiosqlite.connect(self.db_path) as db:
             db.row_factory = aiosqlite.Row
             cursor = await db.execute(
                 "SELECT run_id, channel, user_id, chat_id, label, task, started_at "
                 f"FROM subagent_chats {where} ORDER BY started_at DESC, rowid DESC",
-                origin or (),
+                params,
             )
             return [dict(row) for row in await cursor.fetchall()]
 
@@ -842,8 +856,10 @@ class ConversationHistory:
                 for rid, role, payload, created_at in await cursor.fetchall()
             ]
 
-    async def list_chats(self, *, include_subagents: bool = False) -> list[dict[str, str]]:
-        """List every known (channel, user_id, chat_id), most-recently-active first.
+    async def list_chats(
+        self, *, include_subagents: bool = False, limit: int | None = None, offset: int = 0
+    ) -> list[dict[str, str]]:
+        """List known (channel, user_id, chat_id) keys, most-recently-active first.
 
         Includes chats with turns, session messages or bindings. Inspect also
         includes chats with subagent runs. ``last_active`` is the most recent
@@ -881,8 +897,9 @@ class ConversationHistory:
                   AND a.chat_id = c.chat_id
                 ORDER BY a.last_active IS NULL, a.last_active DESC,
                          c.channel, c.user_id, c.chat_id
+                LIMIT ? OFFSET ?
                 """,
-                (include_subagents, include_subagents),
+                (include_subagents, include_subagents, -1 if limit is None else limit, offset),
             )
             rows = await cursor.fetchall()
         return [

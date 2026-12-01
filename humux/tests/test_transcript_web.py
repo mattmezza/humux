@@ -336,6 +336,104 @@ def test_inspect_chats_opens_the_admin_transcript_without_a_share_token(tmp_path
     assert client.get("/t/sub_admin/messages").status_code == 404
 
 
+def test_inspect_chats_pages_parents_in_stable_recent_first_order(tmp_path) -> None:
+    async def seed():
+        history = _history(tmp_path)
+        for i in reversed(range(25)):
+            # Binding-only parents tie on activity and sort by their chat ID.
+            await history.set_chat_agent("telegram", "u1", "ada", f"bound-{i:02d}")
+        for i in ("00", "24"):
+            await history.start_subagent_chat(
+                SubagentRun(
+                    run_id=f"sub_{i}",
+                    agent="Ada",
+                    task=f"run {i}",
+                    origin_channel="telegram",
+                    origin_user_id="u1",
+                    origin_chat_id="run-only" if i == "00" else "bound-24",
+                )
+            )
+        await history.set_chat_agent("telegram", "u1", "ada", "oldest")
+
+    asyncio.run(seed())
+    headers = {"Authorization": "Bearer secret"}
+    client = _client(tmp_path)
+    first = client.get("/partials/chats", headers=headers)
+    assert first.status_code == 200
+    assert first.headers["cache-control"] == "no-store"
+    assert first.text.count('href="/admin/chat?') == 27  # 25 parents + 2 subagents
+    assert "oldest" not in first.text
+    assert "run_id=sub_00" in first.text and "run_id=sub_24" in first.text
+    assert first.text.index("chat_id=run-only") < first.text.index("chat_id=bound-00")
+    assert 'hx-get="/partials/chats?page=1"' not in first.text
+
+    next_url = re.search(r'hx-get="(/partials/chats\?page=2)"', first.text)[1]
+    assert client.get(next_url).status_code == 401
+    second = client.get(next_url, headers=headers)
+    assert second.status_code == 200
+    assert second.text.count('href="/admin/chat?') == 2
+    assert "chat_id=bound-23" in second.text and "chat_id=oldest" in second.text
+    assert "run_id=" not in second.text
+    assert 'hx-get="/partials/chats?page=3"' not in second.text
+    prev_url = re.search(r'hx-get="(/partials/chats\?page=1)"', second.text)[1]
+    previous = client.get(prev_url, headers=headers)
+    assert re.findall(r'href="[^"]+"', previous.text) == re.findall(r'href="[^"]+"', first.text)
+
+
+def test_inspect_chats_searches_all_pages_before_paginating(tmp_path) -> None:
+    async def seed():
+        history = _history(tmp_path)
+        for i in range(26):
+            await history.set_chat_agent("telegram", "u1", "ada", f"match-&-{i:02d}")
+        await history.set_chat_agent("telegram", "u1", "ada", "aaa-other")
+        await history.start_subagent_chat(
+            SubagentRun(
+                run_id="sub_search",
+                agent="Ada",
+                task="task",
+                label="Quarterly review",
+                origin_channel="telegram",
+                origin_user_id="u1",
+                origin_chat_id="runs",
+            )
+        )
+
+    asyncio.run(seed())
+    headers = {"Authorization": "Bearer secret"}
+    client = _client(tmp_path)
+    matches = client.get("/partials/chats", params={"q": "MATCH-&-"}, headers=headers)
+    assert matches.text.count('href="/admin/chat?') == 25
+    assert "aaa-other" not in matches.text and "sub_search" not in matches.text
+    assert "match-%26-24" in matches.text and "match-%26-25" not in matches.text
+    next_url = html.unescape(re.search(r'hx-get="(/partials/chats\?page=2[^"]+)"', matches.text)[1])
+    last = client.get(next_url, headers=headers)
+    assert last.text.count('href="/admin/chat?') == 1
+    assert "match-%26-25" in last.text
+    prev_url = html.unescape(re.search(r'hx-get="(/partials/chats\?page=1[^"]+)"', last.text)[1])
+    assert client.get(prev_url, headers=headers).text == matches.text
+
+    run_match = client.get("/partials/chats", params={"q": "quarterly review"}, headers=headers)
+    assert "chat_id=runs" in run_match.text and "run_id=sub_search" in run_match.text
+    no_match = client.get("/partials/chats", params={"q": "nothing here"}, headers=headers)
+    assert "No chats match" in no_match.text and 'href="/admin/chat?' not in no_match.text
+
+
+def test_inspect_chats_empty_and_out_of_range_pages(tmp_path) -> None:
+    headers = {"Authorization": "Bearer secret"}
+    client = _client(tmp_path)
+    empty = client.get("/partials/chats", headers=headers)
+    assert "No chats yet." in empty.text
+    assert 'aria-label="Chat pagination"' not in empty.text
+
+    asyncio.run(_history(tmp_path).set_chat_agent("telegram", "u1", "ada", "only-chat"))
+    first = client.get("/partials/chats", headers=headers)
+    stale = client.get("/partials/chats?page=99", headers=headers)
+    assert "only-chat" in first.text
+    assert 'aria-label="Chat pagination"' not in first.text
+    assert stale.text == first.text
+    assert client.get("/partials/chats?page=0", headers=headers).status_code == 422
+
+
 @pytest.mark.parametrize(("setup_complete", "has_password"), [(False, True), (True, False)])
 def test_private_inspection_requires_a_configured_admin_login(
     tmp_path, setup_complete, has_password
