@@ -68,8 +68,16 @@
     </div>
   </aside>
 
-  <main class="feed" id="feed" aria-live="polite">
-    <p class="empty" id="empty">Loading transcript…</p>
+  <main class="feed">
+    <div id="feed" aria-live="polite">
+      <p class="empty" id="empty">Loading transcript…</p>
+    </div>
+    <footer id="activity" class="activity" hidden>
+      <div class="activity-pill" role="status">
+        <span class="dot" aria-hidden="true"></span>
+        <span id="activity-label"></span><span id="activity-elapsed" aria-hidden="true"></span>
+      </div>
+    </footer>
   </main>
 </div>
 
@@ -100,8 +108,12 @@
   var jumpLabel = document.getElementById("jump-label");
   var live = document.getElementById("live");
   var liveLabel = document.getElementById("live-label");
+  var activity = document.getElementById("activity");
+  var activityLabel = document.getElementById("activity-label");
+  var activityElapsed = document.getElementById("activity-elapsed");
   var cursor = 0, first = true, fails = 0, group = null;
   var lastDay = "", unread = false, sectionId = 0;
+  var pendingOutputs = new Map();
 
   // -- markdown-lite ---------------------------------------------------------
   function esc(s) {
@@ -148,130 +160,78 @@
     if (html !== undefined) node.innerHTML = html;
     return node;
   }
-  // -- json viewer -----------------------------------------------------------
-  var STR_CLIP = 200;
-
-  function punct(text) {
-    var node = el("span", "jpunct");
+  function textEl(tag, cls, text) {
+    var node = el(tag, cls);
     node.textContent = text;
     return node;
   }
 
-  /* A string value, quoted and escaped, clipped with an inline "more" toggle. */
-  function jsonString(value) {
-    var full = JSON.stringify(value);
-    var span = el("span", "jstr");
-    if (full.length <= STR_CLIP) {
-      span.textContent = full;
-      return span;
-    }
-    var short = full.slice(0, STR_CLIP) + '…"';
-    span.textContent = short;
-    var wrap = el("span");
-    var more = el("button", "more", "more");
-    more.type = "button";
-    more.addEventListener("click", function () {
-      var open = span.textContent === short;
-      span.textContent = open ? full : short;
-      more.textContent = open ? "less" : "more";
-    });
-    wrap.appendChild(span);
-    wrap.appendChild(more);
-    return wrap;
+  // -- tool activity ---------------------------------------------------------
+  function fieldLabel(key) {
+    if (key === "workdir") return "Working directory";
+    if (key === "q") return "Query";
+    var words = key.replace(/[_.-]+/g, " ").trim() || key;
+    return words.charAt(0).toUpperCase() + words.slice(1);
   }
 
-  function jsonLeaf(value) {
-    if (typeof value === "string") return jsonString(value);
-    var span = el("span", value === null ? "jnull" : typeof value === "number" ? "jnum" : "jbool");
-    span.textContent = String(value);
-    return span;
+  function toolLabel(name) {
+    return name === "bash" ? "Run command" : fieldLabel(name || "Tool");
   }
 
-  function jsonKey(row, key) {
-    if (key === null) return;
-    var node = el("span", "jkey");
-    node.textContent = key;
-    row.appendChild(node);
-    row.appendChild(punct(": "));
-  }
-
-  /* One value → one row (leaf) or a collapsible node. Nesting from depth 2 down
-     starts collapsed so a big payload still reads as a shape, not a wall. */
-  function jsonValue(value, key, depth, comma) {
-    var row;
-    if (!value || typeof value !== "object") {
-      row = el("div", "jrow");
-      jsonKey(row, key);
-      row.appendChild(jsonLeaf(value));
-      if (comma) row.appendChild(punct(","));
-      return row;
+  function detail(cls, label, content) {
+    var node = el("details", "tool-detail " + cls);
+    node.appendChild(textEl("summary", "", label));
+    function expand() {
+      if (!node.open) return;
+      node.appendChild(content());
+      node.removeEventListener("toggle", expand);
     }
-    var arr = Array.isArray(value);
-    var keys = arr ? null : Object.keys(value);
-    var count = arr ? value.length : keys.length;
-    var open = arr ? "[" : "{";
-    var close = arr ? "]" : "}";
-    if (!count) {
-      row = el("div", "jrow");
-      jsonKey(row, key);
-      row.appendChild(punct(open + close + (comma ? "," : "")));
-      return row;
-    }
-    var node = el("div", "jnode" + (depth >= 2 ? " collapsed" : ""));
-    var head = el("div", "jrow jhead");
-    head.tabIndex = 0;
-    head.setAttribute("role", "button");
-    head.setAttribute("aria-expanded", depth >= 2 ? "false" : "true");
-    head.appendChild(el("span", "jtog"));
-    jsonKey(head, key);
-    head.appendChild(punct(open));
-    var hint = el("span", "jhint");
-    var unit = arr ? "item" : "key";
-    hint.textContent = "…" + close + " " + count + " " + unit + (count === 1 ? "" : "s");
-    head.appendChild(hint);
-    var kids = el("div", "jkids");
-    (keys || value).forEach(function (item, i) {
-      var last = i === count - 1;
-      kids.appendChild(arr
-        ? jsonValue(item, null, depth + 1, !last)
-        : jsonValue(value[item], item, depth + 1, !last));
-    });
-    var tail = el("div", "jrow jclose");
-    tail.appendChild(punct(close + (comma ? "," : "")));
-    node.appendChild(head);
-    node.appendChild(kids);
-    node.appendChild(tail);
-    function toggle() {
-      var collapsed = node.classList.toggle("collapsed");
-      head.setAttribute("aria-expanded", collapsed ? "false" : "true");
-    }
-    head.addEventListener("click", toggle);
-    head.addEventListener("keydown", function (e) {
-      if (e.key === "Enter" || e.key === " ") { e.preventDefault(); toggle(); }
-    });
+    node.addEventListener("toggle", expand);
     return node;
   }
 
-  /* Tool args arrive already decoded; results arrive as text that is often JSON.
-     Either way: a tree when it is JSON, wrapped monospace text when it is not. */
-  function payloadView(value) {
-    var data = value;
-    if (typeof data === "string") {
-      var head = data.trim().charAt(0);
-      if (head === "{" || head === "[") {
-        try { data = JSON.parse(data); } catch (e) { data = value; }
-      }
+  function toolValue(value, depth) {
+    if (value && typeof value === "object") {
+      var array = Array.isArray(value);
+      var fields = Object.entries(value);
+      if (!fields.length) return textEl("span", "tool-note", array ? "No items" : "No fields");
+      if (depth >= 3) return detail("", "Show nested fields", function () {
+        return toolValue(value, 0);
+      });
+      var list = el(array ? "ul" : "dl", array ? "tool-items" : "tool-fields");
+      fields.forEach(function ([key, item]) {
+        var row = el(array ? "li" : "div");
+        var field = array ? row : el("dd");
+        field.appendChild(toolValue(item, depth + 1));
+        if (!array) row.append(textEl("dt", "", fieldLabel(key)), field);
+        list.appendChild(row);
+      });
+      return list;
     }
-    if (data && typeof data === "object") {
-      var box = el("div", "json");
-      box.appendChild(jsonValue(data, null, 0, false));
-      return box;
+    var text = value == null ? "Not set" : value === "" ? "Empty" :
+      typeof value === "boolean" ? (value ? "Yes" : "No") : String(value);
+    if (text.length > 240) {
+      var preview = text.trim().replace(/\s+/g, " ").slice(0, 120) + "…";
+      return detail("", preview, function () {
+        return textEl("div", "tool-value", text);
+      });
     }
-    var pre = el("pre", "raw");
-    var code = el("code");
-    code.textContent = typeof value === "string" ? value : String(value);
-    pre.appendChild(code);
-    return pre;
+    return textEl("span", "tool-value", text);
+  }
+
+  function toolOutput(entry) {
+    return detail(entry.is_error ? "tool-error" : "tool-output",
+      entry.is_error ? "View error" : "View output", function () {
+        var text = entry.text;
+        if (!text.trim()) return textEl("div", "tool-note", "No output");
+        if (/^\s*[\[{]/.test(text)) {
+          // Output may be non-JSON or truncated by the feed; preserve it as text.
+          try { return toolValue(JSON.parse(text), 0); } catch (e) { /* plain text */ }
+        }
+        var pre = el("pre", "tool-raw");
+        pre.appendChild(textEl("code", "", text));
+        return pre;
+      });
   }
 
   function renderText(entry) {
@@ -328,7 +288,7 @@
     chip.addEventListener("click", function () {
       openSection(chip, panel, !panel.classList.contains("open"));
     });
-    return { chip: chip, panel: panel, box: box, count: 0, names: [] };
+    return { chip: chip, panel: panel, box: box };
   }
 
   function renderThinking(g, entry) {
@@ -340,33 +300,56 @@
     g.think.box.appendChild(el("div", "think", md(entry.text)));
   }
 
-  function renderTool(g, entry) {
-    if (!g.tools) g.tools = section(g, "tool-sec");
-    var t = g.tools;
-    var call = el("div", "call");
-    if (entry.kind === "tool_call") {
-      t.count++;
-      if (t.names.length < 1) t.names.push(entry.name || "tool");
-      call.appendChild(el("div", "call-name", esc(entry.name || "tool")));
-      call.appendChild(payloadView(entry.args));
-    } else {
-      call.appendChild(el("div", "label", esc(entry.name ? entry.name + " result" : "result")));
-      var pre = payloadView(entry.text);
-      call.appendChild(pre);
-      if (pre.tagName === "PRE" && entry.text.length > 400) {
-        pre.classList.add("clip");
-        var more = el("button", "more", "show more");
-        more.type = "button";
-        more.addEventListener("click", function () {
-          var clipped = pre.classList.toggle("clip");
-          more.textContent = clipped ? "show more" : "show less";
-        });
-        call.appendChild(more);
-      }
+  function addToolStep(title) {
+    if (!group) group = newGroup();
+    if (!group.tools) {
+      var sectionView = section(group, "tool-sec");
+      var list = el("ol", "tool-steps");
+      list.setAttribute("aria-label", "Tool steps");
+      sectionView.box.appendChild(list);
+      group.tools = { chip: sectionView.chip, list: list, first: title };
     }
-    t.box.appendChild(call);
-    var extra = t.count - 1;
-    t.chip.textContent = (t.names[0] || "Tool result") + (extra > 0 ? " (+" + extra + " more)" : "");
+    var tools = group.tools;
+    var step = el("li", "tool-step");
+    tools.list.appendChild(step);
+    var extra = tools.list.children.length - 1;
+    var preview = tools.first.replace(/\s+/g, " ");
+    if (preview.length > 96) preview = preview.slice(0, 95) + "…";
+    tools.chip.textContent = preview + (extra ? " (+" + extra + " more)" : "");
+    step.appendChild(textEl("div", "tool-title", title));
+    return step;
+  }
+
+  function renderTool(entry) {
+    var label = toolLabel(entry.name);
+    if (entry.kind === "tool_result") {
+      var slot = entry.call_id && pendingOutputs.get(entry.call_id);
+      if (slot) {
+        slot.replaceWith(toolOutput(entry));
+        pendingOutputs.delete(entry.call_id);
+      } else {
+        addToolStep(label + " result").appendChild(toolOutput(entry));
+      }
+      return;
+    }
+
+    var args = entry.args;
+    var objectArgs = args && typeof args === "object" && !Array.isArray(args);
+    var purpose = objectArgs && typeof args.purpose === "string" ? args.purpose.trim() : "";
+    var step = addToolStep(purpose || label);
+    if (purpose && purpose !== label) step.appendChild(textEl("div", "tool-name", label));
+    if (objectArgs && purpose) {
+      var { purpose: _purpose, ...fields } = args;
+      args = fields;
+    }
+    if (args != null && (typeof args !== "object" || Object.keys(args).length)) {
+      step.appendChild(toolValue(args, 0));
+    }
+    if (entry.call_id) {
+      var output = textEl("div", "tool-note tool-pending-output", "No output recorded");
+      step.appendChild(output);
+      pendingOutputs.set(entry.call_id, output);
+    }
   }
 
   /* Always-expand thinking: a viewer preference, remembered per browser. New
@@ -399,10 +382,11 @@
 
   function render(entries) {
     entries.forEach(function (entry) {
-      if (entry.kind === "text") { renderText(entry); return; }
-      if (!group) group = newGroup();
-      if (entry.kind === "reasoning") renderThinking(group, entry);
-      else renderTool(group, entry);
+      if (entry.kind === "text") renderText(entry);
+      else if (entry.kind === "reasoning") {
+        if (!group) group = newGroup();
+        renderThinking(group, entry);
+      } else if (entry.kind === "tool_call" || entry.kind === "tool_result") renderTool(entry);
     });
   }
 
@@ -424,7 +408,7 @@
   pill.addEventListener("click", function () { toBottom(true); });
   window.addEventListener("scroll", updateJump, { passive: true });
   window.addEventListener("resize", updateJump);
-  if ("ResizeObserver" in window) new ResizeObserver(updateJump).observe(feed);
+  if ("ResizeObserver" in window) new ResizeObserver(updateJump).observe(feed.parentElement);
 
   // -- share -----------------------------------------------------------------
   var share = document.getElementById("share");
@@ -539,6 +523,29 @@
     if (liveLabel.textContent !== label) liveLabel.textContent = label;
   }
 
+  function duration(seconds) {
+    var hours = Math.floor(seconds / 3600);
+    var minutes = Math.floor(seconds / 60) % 60;
+    var remainder = seconds % 60;
+    if (hours) return hours + " h" + (minutes ? " " + minutes + " min" : "");
+    if (minutes) return minutes + " min" + (remainder ? " " + remainder + " s" : "");
+    return remainder ? remainder + " s" : "<1 s";
+  }
+
+  function updateActivity(work) {
+    activity.hidden = !work;
+    if (!work) return;
+    var working = work.state === "working";
+    var suffixes = { stopped: "stopped", cancelled: "cancelled", error: "failed", partial: "partial" };
+    var suffix = suffixes[work.state];
+    var elapsed = duration(work.elapsed_s);
+    var label = working ? "Working" : "Worked for " + elapsed + (suffix ? " · " + suffix : "");
+    activity.classList.toggle("working", working);
+    if (activityLabel.textContent !== label) activityLabel.textContent = label;
+    // The live region announces state changes, not each poll's clock tick.
+    activityElapsed.textContent = working ? "· " + elapsed : "";
+  }
+
   async function poll() {
     try {
       messagesUrl.searchParams.set("after", cursor);
@@ -549,7 +556,10 @@
         live.hidden = true;
         updateChat({ agent_name: "Chat", links: [] });
         empty.textContent = resp.status === 401 ? "Sign in to Inspect to open this chat." : "Chat not found.";
+        empty.hidden = false;
         feed.replaceChildren(empty);
+        updateActivity(null);
+        pendingOutputs.clear();
         unread = false;
         updateJump();
         return;
@@ -560,20 +570,25 @@
       fails = 0;
       setLive(true);
       cursor = data.cursor;
+      var stick = first || nearBottom();
       if (data.entries.length) {
-        var stick = first || nearBottom();
         empty.remove();
         render(data.entries);
-        if (stick) toBottom(!first);
-        else unread = true;
-        updateJump();
-      } else if (first) {
+        if (!stick) unread = true;
+      } else if (empty.isConnected) {
+        empty.hidden = data.activity?.state === "working";
         empty.textContent = "Nothing here yet. New messages will appear here.";
       }
+      updateActivity(data.activity);
+      if (stick && data.entries.length) toBottom(!first);
+      updateJump();
       first = false;
     } catch (e) {
       fails++;
-      if (fails >= 3) setLive(false);
+      if (fails >= 3) {
+        setLive(false);
+        if (activity.classList.contains("working")) updateActivity(null);
+      }
     }
     setTimeout(poll, fails >= 3 ? 10000 : 2000);
   }
