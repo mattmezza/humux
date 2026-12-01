@@ -203,17 +203,18 @@ https://your-agent.example/t/<token>
   On a wide screen, the conversation list stays alongside the transcript.
   **Jump to latest** appears when you scroll up and changes to **New messages**
   when more arrive. The top-right copy button copies the current page link.
-- **Progressive disclosure** — the agent's chain-of-thought and tool activity sit
-  between messages as collapsed sections ("Thinking", "web_search (+2 more)").
-  Click one to expand reasoning as quiet prose and tool calls as a collapsible JSON
-  tree — arguments and results render as an indented, colour-coded structure you can
-  fold open a level at a time (nested objects start collapsed, showing `{…} 4 keys`),
-  with long strings clipped behind a "more" toggle; non-JSON results stay as wrapped
-  monospace text. The **Thinking** toggle in the top bar opens all existing and
-  incoming reasoning sections. The browser remembers your preference across visits.
-  The main chat records tool round-trips in
-  `session` history mode and shows text turns in `injection` mode. Subagent
-  transcripts record tool activity in both modes.
+- **Progressive disclosure** — thinking and tool activity sit between messages
+  as collapsed sections (for example, "Check the workspace (+2 more)"). Open
+  tool activity to see the steps in call order, with each call's purpose or tool
+  name, labelled arguments, and its output on demand. Each result stays with its
+  call even if it appears in a later update. The **Thinking** toggle opens all
+  existing and incoming reasoning sections and is remembered by the browser.
+  The main chat records tool calls in `session` history mode and shows text turns
+  in `injection` mode. Subagent transcripts record tool activity in both modes.
+- **Work status** — the bottom of the transcript shows **Working** during a reply
+  or delegated run and **Worked for …** when it finishes. This is separate from
+  the connection indicator in the header. Timing is kept by the running Humux
+  process; older transcripts without available timing do not show an estimate.
 
 Set `HUMUX_BASE_URL` to the agent's public URL so the link is reachable from your
 phone; without it the reply points at `localhost` and says so.

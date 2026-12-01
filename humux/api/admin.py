@@ -1549,10 +1549,13 @@ def create_admin_app(
             if run_id
             else await history.transcript_rows(*origin, after=after)
         )
+        agent = agent_state.agent
+        activity = agent.transcript_activity(origin, run_id) if agent is not None else None
         return JSONResponse(
             {
                 "agent_name": name,
                 "links": links,
+                "activity": activity,
                 "entries": to_entries(rows),
                 "cursor": rows[-1]["id"] if rows else max(0, after),
             },

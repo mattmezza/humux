@@ -6,18 +6,23 @@ from __future__ import annotations
 import asyncio
 import html
 import re
+from pathlib import Path
+from time import time
 from types import SimpleNamespace
 from typing import cast
 from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
+from httpx import ASGITransport, AsyncClient
+from playwright.async_api import async_playwright, expect
 
 from api.admin import AgentState, create_admin_app
 from channels.telegram import _MENU_COMMANDS, TelegramChannel
+from core.agent import AgentCore
 from core.config_store import ConfigStore
 from core.history import ConversationHistory, WebShare
-from core.subagents import SubagentRun
+from core.subagents import SubagentRegistry, SubagentRun
 from core.transcript import strip_preamble, to_entries
 
 
@@ -53,9 +58,10 @@ def _history(tmp_path) -> ConversationHistory:
     return ConversationHistory(db_path=str(tmp_path / "history.db"))
 
 
-def _client(tmp_path, **store_options) -> TestClient:
+def _client(tmp_path, *, state=None, **store_options) -> TestClient:
     app, _ = create_admin_app(
-        AgentState(agent=None), cast(ConfigStore, _Store(tmp_path, **store_options))
+        state if state is not None else AgentState(),
+        cast(ConfigStore, _Store(tmp_path, **store_options)),
     )
     return TestClient(app)
 
@@ -188,8 +194,168 @@ def test_session_mode_yields_typed_disclosure_entries(tmp_path) -> None:
     assert kinds == ["text", "reasoning", "tool_call", "text", "tool_result", "text"]
     call = entries[2]
     assert call["name"] == "web_search" and call["args"] == {"q": "cats"}
-    assert entries[4]["name"] == "web_search" and entries[4]["text"] == "found"
+    result = entries[4]
+    assert result["name"] == "web_search" and result["text"] == "found"
+    assert call["call_id"] == result["call_id"] == "t1"
     assert all(e["id"] and "at" in e for e in entries)
+
+
+@pytest.fixture
+def transcript_state():
+    return AgentState()
+
+
+@pytest.fixture
+async def transcript_page(tmp_path, transcript_state):
+    async with async_playwright() as playwright:
+        if not Path(playwright.chromium.executable_path).is_file():
+            pytest.skip("Install Chromium with `uv run playwright install chromium`")
+        browser = await playwright.chromium.launch(channel="chromium")
+        try:
+            page = await browser.new_page(viewport={"width": 360, "height": 720})
+            transport = ASGITransport(app=_client(tmp_path, state=transcript_state).app)
+            async with AsyncClient(transport=transport) as client:
+
+                async def handle(route):
+                    response = await client.get(route.request.url)
+                    await route.fulfill(
+                        status=response.status_code,
+                        headers=dict(response.headers),
+                        body=response.content,
+                    )
+
+                await page.route("http://transcript.test/**", handle)
+                yield page
+        finally:
+            await browser.close()
+
+
+async def test_tool_activity_uses_purpose_and_matches_later_output_by_id(tmp_path, transcript_page):
+    async def seed():
+        history = _history(tmp_path)
+        await history.append_session_message(
+            "telegram",
+            "u1",
+            {
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": "t1",
+                        "name": "bash",
+                        "input": {
+                            "purpose": "Inspect <em>workspace</em>",
+                            "command": "git status",
+                            "workdir": "repo",
+                            "show_details": False,
+                        },
+                    },
+                    {
+                        "type": "tool_use",
+                        "id": "t2",
+                        "name": "bash",
+                        "input": {
+                            "command": "git log",
+                            "options": {"limit": 2},
+                        },
+                    },
+                ],
+            },
+            "c1",
+        )
+        await history.append_session_message(
+            "telegram", "u1", {"role": "assistant", "content": "Checking the workspace."}, "c1"
+        )
+        return await history.web_token("telegram", "u1", "c1")
+
+    token = await seed()
+    page = transcript_page
+    await page.goto(f"http://transcript.test/t/{token}")
+    tool_activity = page.get_by_role("button", name="Inspect <em>workspace</em> (+1 more)")
+    await tool_activity.click(timeout=3000)
+    flow = page.get_by_role("list", name="Tool steps").first
+    first, second = flow.locator(":scope > li").nth(0), flow.locator(":scope > li").nth(1)
+    await expect(first.get_by_text("Inspect <em>workspace</em>", exact=True)).to_be_visible()
+    await expect(first.locator("em")).to_have_count(0)
+    await expect(first.get_by_text("Working directory", exact=True)).to_be_visible()
+    await expect(first.get_by_text("git status", exact=True)).to_be_visible()
+    await expect(first.get_by_text("No", exact=True)).to_be_visible()
+    await expect(first.get_by_text("No output recorded")).to_be_visible()
+    await expect(second.get_by_text("Run command", exact=True)).to_be_visible()
+    await expect(second.get_by_text("Limit", exact=True)).to_be_visible()
+
+    async def finish():
+        await _history(tmp_path).append_session_message(
+            "telegram",
+            "u1",
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "t2",
+                        "content": "Log unavailable",
+                        "is_error": True,
+                    },
+                    {"type": "tool_result", "tool_use_id": "t1", "content": '{"branch":"main"}'},
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "unknown",
+                        "content": "Unmatched output",
+                    },
+                ],
+            },
+            "c1",
+        )
+
+    await finish()
+    await first.get_by_text("View output", exact=True).click()
+    await expect(first.get_by_text("Branch", exact=True)).to_be_visible()
+    await expect(first.get_by_text("main", exact=True)).to_be_visible()
+    await expect(second.get_by_text("Log unavailable")).to_be_hidden()
+    await second.get_by_text("View error", exact=True).press("Enter")
+    await expect(second.get_by_text("Log unavailable")).to_be_visible()
+    await expect(first.get_by_text("Log unavailable")).to_have_count(0)
+    await page.get_by_role("button", name="Tool result", exact=True).click()
+    await page.get_by_text("View output", exact=True).last.click()
+    await expect(page.get_by_text("Unmatched output")).to_be_visible()
+    assert await page.evaluate("document.documentElement.scrollWidth === window.innerWidth")
+
+
+async def test_transcript_footer_updates_from_working_to_worked_without_new_messages(
+    tmp_path, transcript_page, transcript_state
+):
+    history = _history(tmp_path)
+    origin = ("telegram", "u1", "c1")
+    run = SubagentRun(
+        run_id="sub_running",
+        agent="Ada",
+        task="Review the changes",
+        origin_channel=origin[0],
+        origin_user_id=origin[1],
+        origin_chat_id=origin[2],
+    )
+    await history.start_subagent_chat(run)
+    token = await history.web_token(*origin, include_subagents=True)
+    agent = object.__new__(AgentCore)
+    agent.subagents = SubagentRegistry()
+    agent.subagents.register(run)
+    transcript_state.agent = agent
+
+    page = transcript_page
+    await page.goto(f"http://transcript.test/t/{token}/subagents/{run.run_id}")
+    footer = page.locator("footer")
+    await expect(footer.get_by_text("Working", exact=True)).to_be_visible()
+    run.status, run.finished_at = "done", time()
+    run.started_at = run.finished_at - 125
+    await expect(footer.get_by_text("Worked for 2 min 5 s", exact=True)).to_be_visible()
+    assert await footer.evaluate(
+        "footer => document.querySelector('#feed').compareDocumentPosition(footer) & 4"
+    )
+
+    await page.goto(f"http://transcript.test/t/{token}")
+    await expect(page.get_by_text("Live transcript")).to_be_visible()
+    await expect(footer).to_be_hidden()
 
 
 def test_injection_mode_has_text_entries_only(tmp_path) -> None:
@@ -521,6 +687,7 @@ def test_openai_shapes_and_preamble_stripping() -> None:
     assert entries[0]["text"] == "what's up?"  # preamble + memories dropped
     assert entries[2]["args"] == {"cmd": "ls"}
     assert entries[3]["name"] == "bash"  # result labelled from its call
+    assert entries[2]["call_id"] == entries[3]["call_id"] == "c1"
     assert not any("NEVER SHOW THIS" in str(e) for e in entries)
 
 

@@ -311,6 +311,7 @@ class SubagentRun:
     delivery_mode: str = ""  # own turn | steered, once the agent has received the results
     last_progress_at: float = field(default_factory=time.monotonic)
     started_at: float = field(default_factory=time.time)
+    resumed_at: float = 0.0
     finished_at: float = 0.0
     origin_channel: str = ""
     origin_user_id: str = ""

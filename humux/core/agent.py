@@ -12,6 +12,7 @@ import shlex
 import time
 import uuid
 from collections import OrderedDict, deque
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any, cast
@@ -1225,6 +1226,13 @@ class _SubagentDeliveryError(Exception):
         self.mode = mode
 
 
+@dataclass(slots=True)
+class _TurnTiming:
+    started: float
+    finished: float | None = None
+    state: str = "working"
+
+
 class AgentCore:
     def __init__(self, config: Config, secret_store: SecretStore | None = None):
         self.config = config
@@ -1440,6 +1448,34 @@ class AgentCore:
         if turns is None:
             turns = self._active_turns = {}
         return turns
+
+    def _transcript_timings(self) -> OrderedDict[tuple[str, str, str], _TurnTiming]:
+        timings = getattr(self, "_transcript_turn_timings", None)
+        if timings is None:
+            timings = self._transcript_turn_timings = OrderedDict()
+        return timings
+
+    def transcript_activity(
+        self, origin: tuple[str, str, str], run_id: str = ""
+    ) -> dict[str, str | int] | None:
+        """Runtime timing for exactly this conversation or its selected subagent."""
+        if run_id:
+            run = self.subagents.get(run_id)
+            if run is None:
+                return None
+            if (run.origin_channel, run.origin_user_id, run.origin_chat_id) != origin:
+                return None
+            start = run.resumed_at or run.started_at
+            elapsed = (run.finished_at or time.time()) - start
+            state = "working" if run.status == "running" else run.status
+        else:
+            timing = self._transcript_timings().get(origin)
+            if timing is None:
+                return None
+            end = timing.finished if timing.finished is not None else time.monotonic()
+            elapsed = end - timing.started
+            state = timing.state
+        return {"state": state, "elapsed_s": int(max(0, elapsed))}
 
     def request_stop(self, channel: str, user_id: str, chat_id: str) -> bool:
         """Ask the running turn of one chat to abort at the next tool round.
@@ -1669,6 +1705,7 @@ class AgentCore:
                 await self.history.clear_session(channel, user_id, chat_id)
             else:
                 await self.history.clear(channel, user_id, chat_id)
+            self._transcript_timings().pop((channel, user_id, chat_id), None)
             log.info(
                 "Conversation cleared by user (channel=%s, user=%s, chat=%s)",
                 channel,
@@ -1768,6 +1805,45 @@ class AgentCore:
                 return AgentResponse(text="")
             reaction = None
 
+        # The decision gate accepted this reply; time preparation and execution,
+        # not queued messages, control commands, or record-only group traffic.
+        origin = (channel, user_id, chat_id)
+        timings = self._transcript_timings()
+        timing = timings[origin] = _TurnTiming(time.monotonic())
+        try:
+            return await self._run_reply(
+                origin, message, attachments, agent, message_id, woken_by_subagent, reaction, timing
+            )
+        except asyncio.CancelledError:
+            timing.state = "stopped"
+            raise
+        except Exception:
+            timing.state = "error"
+            raise
+        finally:
+            timing.finished = time.monotonic()
+            if timing.state == "working":
+                timing.state = "done"
+            timings.move_to_end(origin)
+            # Keep recent timings only; never evict an active turn.
+            if len(timings) > 256:
+                for key, item in timings.items():
+                    if item.finished is not None:
+                        del timings[key]
+                        break
+
+    async def _run_reply(
+        self,
+        origin: tuple[str, str, str],
+        message: str,
+        attachments: list[Attachment] | None,
+        agent: Agent | None,
+        message_id: int | None,
+        woken_by_subagent: bool,
+        reaction: str | None,
+        timing: _TurnTiming,
+    ) -> AgentResponse:
+        channel, user_id, chat_id = origin
         # Goal decomposition — classify and (if complex) decompose the request.
         # The resulting plan is request-specific, so it is injected per turn
         # (in the user-message preamble), not baked into the static prompt.
@@ -1817,8 +1893,7 @@ class AgentCore:
         # Register this turn's abort Event so /stop and the Stop button can reach it
         # (#146). The chat lock serialises turns of one key, so there's never a live
         # entry to clobber; popped in finally whether the turn returns or raises.
-        turn_key = (channel, user_id, chat_id)
-        self._active_turns_map()[turn_key] = asyncio.Event()
+        abort = self._active_turns_map()[origin] = asyncio.Event()
 
         # Record every generate() this turn under this context so the admin
         # Inspect tab can show the exact last-sent payload (#99). Reset in finally
@@ -1861,7 +1936,9 @@ class AgentCore:
         finally:
             reset_capture_context(cap_token)
             reset_usage_agent(agent_token)
-            self._active_turns_map().pop(turn_key, None)
+            self._active_turns_map().pop(origin, None)
+            if abort.is_set():
+                timing.state = "stopped"
 
     async def _apply_decision_reaction(
         self, emoji: str, agent: Agent | None, channel: str, chat_id: str, message_id: int | None
@@ -4180,6 +4257,7 @@ class AgentCore:
         # Claim before awaiting so competing requests cannot resume twice.
         run.status = "running"
         run.continuations += 1
+        run.resumed_at = time.time()
         run.finished_at = 0
         run.synthesized = False
         run.delivery_status = "pending"

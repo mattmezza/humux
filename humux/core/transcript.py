@@ -5,8 +5,8 @@ knowing anything about providers or history modes:
 
     {"kind": "text",        "role": "user"|"assistant", "text": ...}
     {"kind": "reasoning",   "text": ...}
-    {"kind": "tool_call",   "name": ..., "args": {...}}
-    {"kind": "tool_result", "name": ..., "text": ...}
+    {"kind": "tool_call",   "call_id": ..., "name": ..., "args": {...}}
+    {"kind": "tool_result", "call_id": ..., "name": ..., "text": ..., "is_error": ...}
 
 Injection mode stores plain text turns, so it only ever yields ``text``.
 Session mode stores the provider-shaped message array, so Anthropic content
@@ -32,7 +32,7 @@ _PREAMBLE_MARKER = "[Current date & time:"
 _PREAMBLE_BLOCK = re.compile(r"\A(?:\[[^\]]*\]|<([a-z_]+)>.*?</\1>)\s*", re.S)
 
 # Tool results can be megabytes (a file read, a search dump). Cap what we ship;
-# the page shows the head behind a "show more" anyway.
+# output is available on demand in the viewer.
 _MAX_RESULT_CHARS = 8000
 
 
@@ -94,8 +94,10 @@ def _session_entries(msg: dict, names: dict[str, str]) -> list[dict]:
         return [
             {
                 "kind": "tool_result",
+                "call_id": call_id,
                 "name": msg.get("name") or names.get(call_id, ""),
                 "text": _truncate(_block_text(msg.get("content"))),
+                "is_error": msg.get("is_error") is True,
             }
         ]
 
@@ -123,15 +125,26 @@ def _session_entries(msg: dict, names: dict[str, str]) -> list[dict]:
                 out.append({"kind": "reasoning", "text": "[redacted reasoning]"})
             elif btype == "tool_use":
                 name = str(block.get("name") or "")
-                names[str(block.get("id") or "")] = name
-                out.append({"kind": "tool_call", "name": name, "args": block.get("input") or {}})
+                call_id = str(block.get("id") or "")
+                if call_id:
+                    names[call_id] = name
+                out.append(
+                    {
+                        "kind": "tool_call",
+                        "call_id": call_id,
+                        "name": name,
+                        "args": _parse_args(block.get("input")),
+                    }
+                )
             elif btype == "tool_result":
                 call_id = str(block.get("tool_use_id") or "")
                 out.append(
                     {
                         "kind": "tool_result",
+                        "call_id": call_id,
                         "name": names.get(call_id, ""),
                         "text": _truncate(_block_text(block.get("content"))),
+                        "is_error": block.get("is_error") is True,
                     }
                 )
             elif btype in ("image", "input_image", "image_url"):
@@ -142,8 +155,17 @@ def _session_entries(msg: dict, names: dict[str, str]) -> list[dict]:
             continue
         fn = call.get("function") or {}
         name = str(fn.get("name") or "")
-        names[str(call.get("id") or "")] = name
-        out.append({"kind": "tool_call", "name": name, "args": _parse_args(fn.get("arguments"))})
+        call_id = str(call.get("id") or "")
+        if call_id:
+            names[call_id] = name
+        out.append(
+            {
+                "kind": "tool_call",
+                "call_id": call_id,
+                "name": name,
+                "args": _parse_args(fn.get("arguments")),
+            }
+        )
 
     text = "\n\n".join(p for p in text_parts if p).strip()
     if role == "user":

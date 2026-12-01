@@ -67,6 +67,9 @@ class _AgentStub:
     def _build_default_accounts(self, config):
         return None
 
+    def transcript_activity(self, origin, run_id=""):
+        return None
+
 
 def _client(tmp_path):
     agent = _AgentStub()
