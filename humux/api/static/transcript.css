@@ -275,7 +275,7 @@ code {
   border-radius: .25rem;
   font: .875em var(--mono);
 }
-pre, .json {
+pre {
   min-width: 0;
   background: var(--code);
   border: 1px solid var(--border);
@@ -331,36 +331,67 @@ pre code { background: none; padding: 0; font: inherit; }
   overflow-wrap: anywhere;
 }
 .think { color: var(--muted); font-size: .9rem; }
-.call + .call, .think + .think { margin-top: .65rem; }
-.call-name { color: var(--ink); font: 600 .8125rem/1.4 var(--mono); }
-.call pre, .json { margin: .35rem 0 0; }
-.call .label { color: var(--muted); font: .75rem/1.4 var(--mono); }
-.more {
-  min-height: 44px;
-  border: 0;
-  padding: 0 .35rem;
-  background: none;
+.think + .think { margin-top: .65rem; }
+
+.tool-steps { margin: 0; padding-inline-start: 1.8rem; }
+.tool-step { padding: .45rem 0 .55rem .35rem; }
+.tool-step + .tool-step { border-top: 1px solid var(--border); }
+.tool-step::marker { color: var(--accent); font: 650 .75rem var(--mono); }
+.tool-title { color: var(--ink); font-size: .95rem; font-weight: 650; line-height: 1.4; }
+.tool-name, .tool-note { color: var(--muted); font: .75rem/1.45 var(--mono); }
+.tool-name { margin-top: .2rem; }
+.tool-pending-output { margin-top: .55rem; }
+.tool-fields, .tool-items { margin: 0; font: .8125rem/1.5 var(--mono); }
+.tool-step > .tool-fields, .tool-step > .tool-items { margin-top: .55rem; }
+.tool-fields > div + div, .tool-items > li + li { margin-top: .3rem; }
+.tool-fields dt { color: var(--muted); font-size: .75rem; }
+.tool-fields dd { margin: 0; min-width: 0; }
+.tool-items { padding-inline-start: 1.1rem; }
+.tool-fields .tool-fields { padding-inline-start: .65rem; border-inline-start: 1px solid var(--border); }
+.tool-value, pre.tool-raw { white-space: pre-wrap; overflow-wrap: anywhere; }
+.tool-detail > summary {
+  min-height: 24px;
+  padding-block: .2rem;
   color: var(--accent);
-  font: .75rem var(--mono);
-  text-decoration: underline;
+  font: .75rem/1.5 var(--mono);
   cursor: pointer;
 }
-pre.clip { max-height: 11rem; overflow: hidden; }
-pre.raw { white-space: pre-wrap; overflow-wrap: anywhere; }
-.jrow { white-space: pre-wrap; overflow-wrap: anywhere; }
-.jkids { padding-left: .8ch; }
-.jhead { cursor: pointer; }
-.jtog { display: inline-block; width: 1.4ch; color: var(--muted); }
-.jtog::before { content: "▾"; }
-.jnode.collapsed > .jhead .jtog::before { content: "▸"; }
-.jnode.collapsed > .jkids, .jnode.collapsed > .jclose { display: none; }
-.jnode:not(.collapsed) > .jhead .jhint { display: none; }
-.jhint, .jpunct { color: var(--muted); }
-.jkey { color: #93aac6; }
-.jstr { color: var(--accent); }
-.jnum { color: #d3a877; }
-.jbool { color: #bd9dd2; }
-.jnull { color: var(--muted); font-style: italic; }
+.tool-step > .tool-detail { margin-top: .3rem; }
+.tool-step > .tool-detail > summary { min-height: 44px; padding-block: .8rem; }
+.tool-error > summary { color: var(--color-warn, #ca6); }
+pre.tool-raw { margin: .25rem 0 0; }
+
+.activity {
+  display: flex;
+  align-items: center;
+  gap: .65rem;
+  margin-block: 1rem 0;
+  color: var(--muted);
+}
+.activity::before, .activity::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--border);
+}
+.activity-pill {
+  display: flex;
+  align-items: center;
+  gap: .45rem;
+  padding: .4rem .65rem;
+  border: 1px solid var(--border);
+  border-radius: 1rem;
+  background: var(--surface);
+  font: .75rem/1.4 var(--mono);
+  font-variant-numeric: tabular-nums;
+}
+.activity-pill .dot { flex: none; }
+#activity-elapsed:empty { display: none; }
+.activity.working .activity-pill {
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+.activity.working .dot { animation: activity-pulse 1.8s ease-in-out infinite alternate; }
+@keyframes activity-pulse { to { opacity: .35; } }
 
 .jump {
   position: fixed;
@@ -408,7 +439,7 @@ pre.raw { white-space: pre-wrap; overflow-wrap: anywhere; }
   .feed { padding-top: 1.75rem; }
   .turn.user .body { max-width: 84%; }
   .turn.assistant .body { padding-inline: 1rem; }
-  .jkids { padding-left: 1.5ch; }
+  .tool-fields > div { display: grid; grid-template-columns: minmax(0, 27%) minmax(0, 1fr); gap: .65rem; }
 }
 @media (min-width: 64rem) {
   :root { --column: 86rem; }
@@ -470,4 +501,5 @@ pre.raw { white-space: pre-wrap; overflow-wrap: anywhere; }
 }
 @media (prefers-reduced-motion: reduce) {
   .panel { transition: none; }
+  .activity.working .dot { animation: none; }
 }
